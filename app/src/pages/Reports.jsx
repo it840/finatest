@@ -1,780 +1,970 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import Papa from 'papaparse'
 import * as XLSX from 'xlsx'
 import { supabase } from '../lib/supabase'
 import { useProperty } from '../lib/PropertyContext'
 import { useLookups } from '../lib/useLookups'
-import { num } from '../lib/tableUtils'
-import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts'
+import { openWithFilter } from '../lib/navFilter'
 
-function peso(n) { return n === null || n === undefined ? '—' : '₱' + Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 }) }
-function todayISO() { return new Date().toISOString().slice(0, 10) }
-function startOfWeek(d) { const x = new Date(d); const day = (x.getDay() + 6) % 7; x.setDate(x.getDate() - day); return x }
-function addDays(d, n) { const x = new Date(d); x.setDate(x.getDate() + n); return x }
-function iso(d) { return d.toISOString().slice(0, 10) }
-function startOfMonth(d) { return new Date(d.getFullYear(), d.getMonth(), 1) }
-function endOfMonth(d) { return new Date(d.getFullYear(), d.getMonth() + 1, 0) }
-function localDay(ts) { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
-function daysBetweenTs(from, to) { return Math.max((new Date(to) - new Date(from)) / 86400000, 0) }
-function niceDate(isoStr) { return new Date(`${isoStr}T00:00:00`).toLocaleDateString(undefined, { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' }) }
-function niceMonthDay(isoStr) { return new Date(`${isoStr}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }
-function niceMonthYear(isoStr) { return new Date(`${isoStr}T00:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) }
+// Reports: Overview, Transfers, Maintenance, Disposals and Physical count, each with a period, filters,
+// a comparison with the previous period, and Print / Export (Excel, CSV, PDF via print).
 
-function downloadCsv(filename, rows) {
-  const blob = new Blob([Papa.unparse(rows)], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url; a.download = filename
-  document.body.appendChild(a); a.click(); a.remove()
-  URL.revokeObjectURL(url)
+// ---------- dates (local time) ----------
+const pad = (n) => String(n).padStart(2, '0')
+const isoOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+const dayOf = (ts) => (ts ? isoOf(new Date(ts)) : null)
+const parse = (s) => new Date(`${s}T00:00:00`)
+const addDays = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return isoOf(d) }
+const daysBetween = (a, b) => Math.round((parse(b) - parse(a)) / 86400000)
+const fmt = (s, o = { month: 'short', day: 'numeric', year: 'numeric' }) => (s ? parse(s).toLocaleDateString('en-US', o) : '—')
+const fmtWd = (s) => fmt(s, { weekday: 'short', month: 'short', day: 'numeric' })
+const nf = (n) => Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })
+const peso = (n) => '₱' + Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 })
+
+const PERIODS = {
+  today: { label: 'Today', prev: 'yesterday' },
+  week: { label: 'This week', prev: 'last week' },
+  month: { label: 'This month', prev: 'last month' },
+  quarter: { label: 'This quarter', prev: 'last quarter' },
+  year: { label: 'This year', prev: 'last year' },
+  custom: { label: 'Custom…', prev: 'the previous period' },
 }
 
-// builds a multi-sheet workbook: a KPI summary sheet plus one sheet per data table
-function downloadReportWorkbook(filename, kpis, sheets) {
-  const wb = XLSX.utils.book_new()
-  const kpiSheet = XLSX.utils.json_to_sheet(kpis.map(([label, value]) => ({ Metric: label, Value: value })))
-  XLSX.utils.book_append_sheet(wb, kpiSheet, 'Summary')
-  sheets.forEach(({ name, rows }) => {
-    if (!rows || rows.length === 0) return
-    const ws = XLSX.utils.json_to_sheet(rows)
-    XLSX.utils.book_append_sheet(wb, ws, name.slice(0, 31))
-  })
-  const buf = XLSX.write(wb, { bookType: 'xlsx', type: 'array' })
-  const blob = new Blob([buf], { type: 'application/octet-stream' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url; a.download = filename
-  document.body.appendChild(a); a.click(); a.remove()
-  URL.revokeObjectURL(url)
+// Range for a period. "toDate" ranges stop at today (this week so far); full ranges cover the whole
+// week / month (used by Maintenance, which looks ahead). Returns the matching previous range too.
+function rangeOf(period, custom, { full = false } = {}) {
+  const today = isoOf(new Date())
+  const t = parse(today)
+  let from, to, pFrom, pTo
+  if (period === 'today') { from = to = today; pFrom = pTo = addDays(today, -1) }
+  else if (period === 'week') {
+    from = addDays(today, -((t.getDay() + 6) % 7))
+    to = full ? addDays(from, 6) : today
+    pFrom = addDays(from, -7); pTo = addDays(to, -7)
+  } else if (period === 'month') {
+    from = isoOf(new Date(t.getFullYear(), t.getMonth(), 1))
+    to = full ? isoOf(new Date(t.getFullYear(), t.getMonth() + 1, 0)) : today
+    pFrom = isoOf(new Date(t.getFullYear(), t.getMonth() - 1, 1))
+    const lastPrev = isoOf(new Date(t.getFullYear(), t.getMonth(), 0))
+    const sameDay = isoOf(new Date(t.getFullYear(), t.getMonth() - 1, Math.min(parse(to).getDate(), parse(lastPrev).getDate())))
+    pTo = full ? lastPrev : sameDay
+  } else if (period === 'quarter') {
+    const q = Math.floor(t.getMonth() / 3) * 3
+    from = isoOf(new Date(t.getFullYear(), q, 1))
+    to = full ? isoOf(new Date(t.getFullYear(), q + 3, 0)) : today
+    pFrom = isoOf(new Date(t.getFullYear(), q - 3, 1))
+    pTo = isoOf(new Date(t.getFullYear(), q, 0))
+  } else if (period === 'year') {
+    from = `${t.getFullYear()}-01-01`
+    to = full ? `${t.getFullYear()}-12-31` : today
+    pFrom = `${t.getFullYear() - 1}-01-01`
+    pTo = full ? `${t.getFullYear() - 1}-12-31` : `${t.getFullYear() - 1}${today.slice(4)}`
+  } else {
+    from = custom.from <= custom.to ? custom.from : custom.to
+    to = custom.from <= custom.to ? custom.to : custom.from
+    const len = daysBetween(from, to) + 1
+    pTo = addDays(from, -1); pFrom = addDays(pTo, -(len - 1))
+  }
+  return { from, to, pFrom, pTo, today }
+}
+const inRange = (d, from, to) => !!d && d >= from && d <= to
+
+function describeRange(period, r) {
+  const label = PERIODS[period].label.replace('…', '')
+  if (period === 'today') return `Today · ${fmtWd(r.from)}, ${parse(r.from).getFullYear()}`
+  if (r.from === r.to) return `${label} · ${fmt(r.from)}`
+  return `${label} · ${fmtWd(r.from)} – ${fmtWd(r.to)}, ${parse(r.to).getFullYear()}`
+}
+const describePrev = (period, r) => (period === 'custom' || period === 'today' || period === 'week'
+  ? `${fmt(r.pFrom, { month: 'short', day: 'numeric' })}${r.pFrom !== r.pTo ? ` – ${fmt(r.pTo, { month: 'short', day: 'numeric' })}` : ''}`
+  : `${fmt(r.pFrom, { month: 'short', day: 'numeric' })} – ${fmt(r.pTo, { month: 'short', day: 'numeric', year: 'numeric' })}`)
+
+// ---------- colours (from the design) ----------
+const C = { ink: '#1C1B19', muted: '#5F5B54', accent: '#1F5F8B', amber: '#E08A3C', rust: '#B86A1E', warn: '#8A3F06', grey: '#C9C4BB', track: '#EFECE7', bg: '#F6F5F2' }
+const PILL = {
+  Added: { background: '#E3EEF6', color: '#16476A' },
+  Received: { background: '#E3EEF6', color: '#16476A' },
+  Matched: { background: '#E3EEF6', color: '#16476A' },
+  Completed: { background: '#E3EEF6', color: '#16476A' },
+  Moved: { background: '#EFECE7', color: '#3F3B35' },
+  Cancelled: { background: '#EFECE7', color: '#3F3B35' },
+  Maintenance: { background: '#FBEBDD', color: '#8A3F06' },
+  'In transit': { background: '#FBEBDD', color: '#8A3F06' },
+  'Wrong location': { background: '#FBEBDD', color: '#8A3F06' },
+  'Poor condition': { background: '#F4E1CF', color: '#7A3A08' },
+  'Count mismatch': { background: '#8A3F06', color: '#FFFFFF' },
+  'Quantity different': { background: '#8A3F06', color: '#FFFFFF' },
+  Disposed: { background: '#3F3B35', color: '#FFFFFF' },
+}
+const Pill = ({ text }) => <span className="pill" style={PILL[text] || PILL.Moved}>{text}</span>
+
+// ---------- small building blocks ----------
+function Delta({ now, prev, prevLabel, upIsBad = false, unit = '' }) {
+  if (prev == null) return null
+  const d = now - prev
+  if (d === 0) return <p className="delta">Same as {prevLabel}</p>
+  const color = d > 0 ? (upIsBad ? C.warn : C.accent) : C.muted
+  return <p className="delta" style={{ color }}>{d > 0 ? '▲' : '▼'} {nf(Math.abs(d))}{unit} vs {prevLabel} ({nf(prev)}{unit})</p>
 }
 
-const STATUS_LIST = ['Active', 'In Use', 'Under Maintenance', 'Missing', 'Damaged', 'Retired', 'Disposed']
-
-const icon = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }
-const ICONS = {
-  assets: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M10 2.5l7 3.75v7.5L10 17.5l-7-3.75v-7.5L10 2.5z" /><path d="M3 6.25L10 10l7-3.75M10 10v7.5" /></svg>),
-  added: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M10 4v12M4 10h12" /></svg>),
-  disposed: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M4.5 6h11l-.8 10.2a1.5 1.5 0 01-1.5 1.3H6.8a1.5 1.5 0 01-1.5-1.3L4.5 6z" /><path d="M7.5 3.5h5a1 1 0 011 1V6h-7V4.5a1 1 0 011-1z" /></svg>),
-  maintenance: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M13.2 3.8a3 3 0 00-4 3.6L3.8 13a1.6 1.6 0 002.3 2.3l5.6-5.4a3 3 0 003.6-4l-2 2-1.7-.5-.5-1.7 2.1-2.1z" /></svg>),
-  movement: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M3 6.5h11.5M14.5 6.5L11.5 3.5M14.5 6.5l-3 3" /><path d="M17 13.5H5.5M5.5 13.5l3-3M5.5 13.5l3 3" /></svg>),
-  count: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><rect x="4" y="3.5" width="12" height="14" rx="1.5" /><path d="M7 10.5l1.8 1.8L13 8.3" /></svg>),
-  discrepancy: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M10 2.5l7.5 13.5H2.5L10 2.5z" /><path d="M10 8v3.2M10 14v.1" /></svg>),
-  operational: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><circle cx="10" cy="10" r="7.2" /><path d="M7 10.2l2 2 4-4.4" /></svg>),
-  deployed: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><rect x="3" y="4" width="14" height="9" rx="1.5" /><path d="M7 17h6M10 13v4" /></svg>),
-  warranty: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M10 2.5l6 2.2v4.6c0 4-2.5 6.6-6 8-3.5-1.4-6-4-6-8V4.7L10 2.5z" /></svg>),
-  depreciation: (<svg width="16" height="16" viewBox="0 0 20 20" {...icon}><path d="M3 15l4.5-5 3.5 3 6-7" /><path d="M13 6h4v4" /></svg>),
-  download: (<svg width="14" height="14" viewBox="0 0 20 20" {...icon}><path d="M10 3v10M6.5 9.5L10 13l3.5-3.5" /><path d="M4 15.5h12" /></svg>),
-}
-
-const TONE = {
-  success: { bg: 'bg-success/10', text: 'text-success' },
-  gold: { bg: 'bg-gold/10', text: 'text-gold' },
-  danger: { bg: 'bg-danger/10', text: 'text-danger' },
-}
-
-function KPI({ label, value, tone, iconKey }) {
+function Stat({ label, value, warn, children }) {
   return (
-    <div className="border border-hairline bg-surface rounded-lg px-4 py-3 flex gap-3">
-      <div className={`w-7 h-7 rounded-md flex items-center justify-center flex-shrink-0 ${tone ? tone.bg : 'bg-theme-bg'} ${tone ? tone.text : 'text-theme-muted'}`}>
-        {ICONS[iconKey]}
-      </div>
-      <div className="min-w-0">
-        <div className="text-xs text-muted truncate">{label}</div>
-        <div className={`font-display text-lg mt-0.5 ${tone ? tone.text : 'text-ink'}`}>{value}</div>
-      </div>
-    </div>
-  )
-}
-
-function Panel({ title, children, action }) {
-  return (
-    <div className="border border-hairline bg-surface rounded-lg p-5 mb-6 shadow-[0_1px_2px_rgba(20,43,39,0.03)]">
-      <div className="flex items-center justify-between mb-3">
-        <h2 className="font-display text-base">{title}</h2>
-        {action}
-      </div>
+    <div className={`card${warn ? ' warn' : ''}`} style={{ padding: 16 }}>
+      <p className="lbl">{label}</p>
+      <p className="big">{value}</p>
       {children}
     </div>
   )
 }
 
-function ExportButton({ onClick }) {
+function Bars({ data, labelOf, height = 180, ariaLabel, dim = () => false }) {
+  const max = Math.max(1, ...data.map(d => d.value))
+  const many = data.length > 14
   return (
-    <button onClick={onClick} className="flex items-center gap-1.5 text-xs text-theme-accent hover:underline">
-      {ICONS.download} Export CSV
-    </button>
-  )
-}
-
-function ReportTable({ rows, empty }) {
-  return (
-    <div className="overflow-x-auto border border-hairline rounded">
-      <table className="w-full text-sm">
-        <thead className="bg-theme-active text-theme-text text-xs uppercase tracking-wide">
-          <tr>{['Asset ID', 'Name', 'Category', 'Serial', 'Department', 'Location', 'Status', 'Condition'].map(h => (
-            <th key={h} className="text-left px-3 py-2 font-medium whitespace-nowrap">{h}</th>
-          ))}</tr>
-        </thead>
-        <tbody>
-          {rows.map(r => (
-            <tr key={r.id} className="border-t border-hairline">
-              <td className="px-3 py-2 whitespace-nowrap">{r.asset_code}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.asset_name}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.category}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.serial_number}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.department}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.location}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.status}</td>
-              <td className="px-3 py-2 whitespace-nowrap">{r.condition}</td>
-            </tr>
-          ))}
-          {rows.length === 0 && <tr><td colSpan={8} className="px-3 py-6 text-center text-muted">{empty || 'None.'}</td></tr>}
-        </tbody>
-      </table>
-    </div>
-  )
-}
-
-const TABS = [
-  { key: 'daily', label: 'Daily', icon: (<svg width="14" height="14" viewBox="0 0 20 20" {...icon}><rect x="3.5" y="4" width="13" height="12.5" rx="1.5" /><path d="M3.5 8h13M7 2.5v3M13 2.5v3" /></svg>) },
-  { key: 'weekly', label: 'Weekly', icon: (<svg width="14" height="14" viewBox="0 0 20 20" {...icon}><rect x="3.5" y="4" width="13" height="12.5" rx="1.5" /><path d="M3.5 8h13M6.5 11h2M11.5 11h2M6.5 13.5h2" /></svg>) },
-  { key: 'monthly', label: 'Monthly', icon: (<svg width="14" height="14" viewBox="0 0 20 20" {...icon}><rect x="3.5" y="4" width="13" height="12.5" rx="1.5" /><path d="M3.5 8h13" /><path d="M6.5 11h7M6.5 13.5h4" /></svg>) },
-  { key: 'transfers', label: 'Asset Transfer', icon: (<svg width="14" height="14" viewBox="0 0 20 20" {...icon}><path d="M2.5 5.5h8v8h-8z" /><path d="M10.5 8.5H14l2.5 2.5v2.5h-6" /><circle cx="6" cy="15" r="1.5" /><circle cx="13.5" cy="15" r="1.5" /></svg>) },
-  { key: 'custom', label: 'Custom Range', icon: (<svg width="14" height="14" viewBox="0 0 20 20" {...icon}><rect x="3.5" y="4" width="13" height="12.5" rx="1.5" /><path d="M3.5 8h13" /><path d="M6.5 12h1.2M9.4 12h1.2M12.2 12h1.2" /></svg>) },
-]
-
-export default function Reports() {
-  const { currentPropertyId, currentProperty } = useProperty()
-  const { lookups } = useLookups()
-  const [tab, setTab] = useState('daily')
-  const [rowsRaw, setRows] = useState([])
-  const [movementsRaw, setMovements] = useState([])
-  const [countsRaw, setCounts] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [categoryFilter, setCategoryFilter] = useState('')
-  const [dayFilter, setDayFilter] = useState(todayISO())
-  const [weekAnchor, setWeekAnchor] = useState(todayISO())
-  const [monthFilter, setMonthFilter] = useState(todayISO().slice(0, 7))
-  const [customFrom, setCustomFrom] = useState(iso(addDays(new Date(), -6)))
-  const [customTo, setCustomTo] = useState(todayISO())
-  const [transfersRaw, setTransfers] = useState([])
-  const [transferDir, setTransferDir] = useState('all')
-
-  useEffect(() => {
-    (async () => {
-      const [a, m, p, tr] = await Promise.all([
-        supabase.from('assets_computed').select('*'),
-        supabase.from('movement_log_computed').select('*'),
-        supabase.from('physical_inventory_computed').select('*'),
-        supabase.from('asset_transfers_computed').select('*').order('sent_at', { ascending: false }),
-      ])
-      setTransfers(tr.data || [])
-      setRows(a.data || [])
-      setMovements(m.data || [])
-      setCounts(p.data || [])
-      setLoading(false)
-    })()
-  }, [])
-
-  if (loading) return <div className="text-muted text-sm">Loading reports…</div>
-
-  const inScope = (r) => currentPropertyId === 'all' || r.property_id === currentPropertyId
-  const rows = rowsRaw.filter(inScope).filter(r => !categoryFilter || r.category === categoryFilter)
-  const movements = movementsRaw.filter(inScope)
-  const counts = countsRaw.filter(inScope)
-
-  // ----- Asset Transfers report -----
-  const inTransferScope = (t) => {
-    if (currentPropertyId === 'all') return true
-    if (transferDir === 'outgoing') return t.from_property_id === currentPropertyId
-    if (transferDir === 'incoming') return t.to_property_id === currentPropertyId
-    return t.from_property_id === currentPropertyId || t.to_property_id === currentPropertyId
-  }
-  const transferScope = transfersRaw.filter(inTransferScope).filter(t => !categoryFilter || t.category === categoryFilter)
-  const transfersInRange = transferScope.filter(t => { const d = localDay(t.sent_at); return d >= customFrom && d <= customTo })
-  const trReceived = transfersInRange.filter(t => t.status === 'Received')
-  const trCancelled = transfersInRange.filter(t => t.status === 'Cancelled')
-  const trInTransit = transfersInRange.filter(t => t.status === 'In Transit')
-  const stillInTransit = transferScope.filter(t => t.status === 'In Transit')
-  const trAvgDays = trReceived.length ? trReceived.reduce((sum, t) => sum + daysBetweenTs(t.sent_at, t.received_at), 0) / trReceived.length : null
-  const trQtyReceived = trReceived.reduce((sum, t) => sum + Number(t.qty || 0), 0)
-  const verifyEvents = transfersInRange.flatMap(t => [t.send_verified_method, t.receive_verified_method]).filter(Boolean)
-  const trQrPct = verifyEvents.length ? Math.round((verifyEvents.filter(m => m === 'qr').length / verifyEvents.length) * 100) : null
-  const routeMap = {}
-  transfersInRange.forEach(t => {
-    const k = `${t.from_property_name} → ${t.to_property_name}`
-    if (!routeMap[k]) routeMap[k] = { route: k, transfers: 0, received: 0, in_transit: 0, cancelled: 0, qty: 0 }
-    routeMap[k].transfers += 1
-    routeMap[k].qty += Number(t.qty || 0)
-    if (t.status === 'Received') routeMap[k].received += 1
-    if (t.status === 'In Transit') routeMap[k].in_transit += 1
-    if (t.status === 'Cancelled') routeMap[k].cancelled += 1
-  })
-  const routeRows = Object.values(routeMap).sort((a, b) => b.transfers - a.transfers)
-  const transferExportRows = (list) => list.map(t => ({
-    Transfer: t.transfer_code, Sent: new Date(t.sent_at).toLocaleString(), 'Asset ID': t.asset_code, Asset: t.asset_name, Brand: t.brand,
-    Serial: t.serial_number, Qty: Number(t.qty), 'From property': t.from_property_name, 'From location': t.from_location,
-    'To property': t.to_property_name, 'To location': t.to_location, Status: t.status, 'Sent by': t.sent_by_name,
-    'Send verified': t.send_verified_method === 'qr' ? 'QR scan' : t.send_verified_method === 'manual' ? 'ID typed' : '',
-    'Received at': t.received_at ? new Date(t.received_at).toLocaleString() : '', 'Received by': t.received_by_name,
-    'Receive verified': t.receive_verified_method === 'qr' ? 'QR scan' : t.receive_verified_method === 'manual' ? 'ID typed' : '',
-    'Days in transit': Number(daysBetweenTs(t.sent_at, t.received_at || t.cancelled_at || new Date()).toFixed(1)),
-    Remarks: t.send_remarks, 'Receive remarks': t.receive_remarks, 'Cancel reason': t.cancel_reason,
-  }))
-
-  const actualToday = todayISO()
-  const today = dayFilter // the day the Daily tab focuses on (defaults to actual today)
-  const weekStart = iso(startOfWeek(new Date(weekAnchor)))
-  const weekEnd = iso(addDays(startOfWeek(new Date(weekAnchor)), 6))
-  const monthStart = `${monthFilter}-01`
-  const monthEnd = iso(endOfMonth(new Date(`${monthFilter}-01`)))
-
-  const addedBetween = (from, to) => rows.filter(r => r.acquisition_date && r.acquisition_date >= from && r.acquisition_date <= to)
-  const disposedBetween = (from, to) => rows.filter(r => r.disposal_date && r.disposal_date >= from && r.disposal_date <= to)
-  const maintenanceDueBetween = (from, to) => rows.filter(r => r.maintenance_due && r.maintenance_due >= from && r.maintenance_due <= to)
-  const warrantyExpiringBetween = (from, to) => rows.filter(r => r.warranty_expiry && r.warranty_expiry >= from && r.warranty_expiry <= to)
-  const warrantyOverdue = rows.filter(r => r.warranty_expiry && r.warranty_expiry < actualToday)
-  const movementsBetween = (from, to) => movements.filter(m => m.movement_date && m.movement_date >= from && m.movement_date <= to)
-  const countsBetween = (from, to) => counts.filter(c => c.inventory_date && c.inventory_date >= from && c.inventory_date <= to)
-  const discrepanciesBetween = (from, to) => countsBetween(from, to).filter(c => c.discrepancy && c.discrepancy !== 'No Discrepancy')
-
-  const addedToday = addedBetween(today, today)
-  const addedThisWeek = addedBetween(weekStart, weekEnd)
-  const addedThisMonth = addedBetween(monthStart, monthEnd)
-  const disposedThisMonth = disposedBetween(monthStart, monthEnd)
-  const movementsThisMonth = movementsBetween(monthStart, monthEnd)
-  const discrepanciesThisMonth = discrepanciesBetween(monthStart, monthEnd)
-
-  const categoryTotals = {}
-  rows.forEach(r => {
-    const k = r.category || 'Uncategorized'
-    if (!categoryTotals[k]) categoryTotals[k] = { count: 0, cost: 0 }
-    categoryTotals[k].count += 1
-    categoryTotals[k].cost += Number(r.registered_amount || 0)
-  })
-
-  const locationTotals = {}
-  rows.forEach(r => {
-    const k = r.location || 'Unassigned'
-    locationTotals[k] = (locationTotals[k] || 0) + 1
-  })
-  const topLocations = Object.entries(locationTotals).sort((a, b) => b[1] - a[1]).slice(0, 8)
-    .map(([name, count]) => ({ name, count }))
-
-  const totalDepreciationMonth = rows.reduce((s, r) => s + Number(r.accumulated_depreciation || 0), 0)
-
-  // custom range derived data
-  const addedInRange = addedBetween(customFrom, customTo)
-  const disposedInRange = disposedBetween(customFrom, customTo)
-  const movementsInRange = movementsBetween(customFrom, customTo)
-  const countsInRange = countsBetween(customFrom, customTo)
-  const discrepanciesInRange = discrepanciesBetween(customFrom, customTo)
-  const maintenanceDueInRange = maintenanceDueBetween(customFrom, customTo)
-
-  // last 7 days added, for the weekly trend chart
-  const dailyAddedTrend = []
-  for (let i = 6; i >= 0; i--) {
-    const d = iso(addDays(new Date(actualToday), -i))
-    dailyAddedTrend.push({ name: d.slice(5), count: addedBetween(d, d).length })
-  }
-
-  const propertyLabel = currentPropertyId === 'all' ? 'All Properties' : (currentProperty?.name || 'Property')
-  const fileSafe = (s) => s.replace(/\s+/g, '_').toLowerCase()
-
-  const exportCurrentReport = () => {
-    if (tab === 'transfers') {
-      downloadReportWorkbook(
-        `asset_transfers_report_${customFrom}_to_${customTo}_${fileSafe(propertyLabel)}.xlsx`,
-        [
-          ['Report', 'Asset Transfer'], ['Property', propertyLabel], ['Range', `${customFrom} to ${customTo}`],
-          ['Total transfers', transfersInRange.length], ['Received', trReceived.length], ['In transit', trInTransit.length],
-          ['Cancelled', trCancelled.length], ['Quantity received', trQtyReceived],
-          ['Average days to receive', trAvgDays === null ? '' : Number(trAvgDays.toFixed(1))],
-          ['Verified by QR scan (%)', trQrPct === null ? '' : trQrPct],
-        ],
-        [
-          { name: 'Transfers', rows: transferExportRows(transfersInRange) },
-          { name: 'By route', rows: routeRows },
-          { name: 'Still in transit', rows: transferExportRows(stillInTransit) },
-        ]
-      )
-      return
-    }
-    if (tab === 'daily') {
-      downloadReportWorkbook(
-        `daily_report_${today}_${fileSafe(propertyLabel)}.xlsx`,
-        [
-          ['Report', 'Daily'], ['Property', propertyLabel], ['Date', today],
-          ['Total Assets', rows.length], ['Assets Added Today', addedToday.length],
-          ['Maintenance Due Today', maintenanceDueBetween(today, today).length],
-          ['Movements Logged Today', movementsBetween(today, today).length],
-          ['Counts Logged Today', countsBetween(today, today).length],
-          ['Discrepancies Today', discrepanciesBetween(today, today).length],
-        ],
-        [
-          { name: 'Assets Added Today', rows: addedToday },
-          { name: 'Movements Today', rows: movementsBetween(today, today) },
-        ]
-      )
-    } else if (tab === 'weekly') {
-      downloadReportWorkbook(
-        `weekly_report_${weekStart}_to_${weekEnd}_${fileSafe(propertyLabel)}.xlsx`,
-        [
-          ['Report', 'Weekly'], ['Property', propertyLabel], ['Week', `${weekStart} to ${weekEnd}`],
-          ['Total Assets', rows.length], ['Added This Week', addedThisWeek.length],
-          ['Operational', rows.filter(r => r.status === 'Active').length],
-          ['Deployed', rows.filter(r => r.status === 'In Use').length],
-          ['Under Maintenance', rows.filter(r => r.status === 'Under Maintenance').length],
-          ['Movements This Week', movementsBetween(weekStart, weekEnd).length],
-        ],
-        [
-          { name: 'Status Summary', rows: STATUS_LIST.map(s => ({ status: s, count: rows.filter(r => r.status === s).length })) },
-          { name: 'Warranty Expiring', rows: warrantyExpiringBetween(weekStart, weekEnd) },
-          { name: 'Added This Week', rows: addedThisWeek },
-        ]
-      )
-    } else if (tab === 'monthly') {
-      downloadReportWorkbook(
-        `monthly_report_${monthStart.slice(0, 7)}_${fileSafe(propertyLabel)}.xlsx`,
-        [
-          ['Report', 'Monthly'], ['Property', propertyLabel], ['Month', `${monthStart} to ${monthEnd}`],
-          ['Total Assets', rows.length], ['Added This Month', addedThisMonth.length],
-          ['Disposed This Month', disposedThisMonth.length], ['Movements This Month', movementsThisMonth.length],
-          ['Warranty Overdue', warrantyOverdue.length], ['Accumulated Depreciation', totalDepreciationMonth],
-        ],
-        [
-          { name: 'Category Summary', rows: Object.entries(categoryTotals).map(([category, v]) => ({ category, count: v.count, purchase_cost: v.cost })) },
-          { name: 'Top Locations', rows: topLocations },
-          { name: 'Disposed This Month', rows: disposedThisMonth },
-          { name: 'Discrepancies This Month', rows: discrepanciesThisMonth },
-        ]
-      )
-    } else {
-      downloadReportWorkbook(
-        `custom_report_${customFrom}_to_${customTo}_${fileSafe(propertyLabel)}.xlsx`,
-        [
-          ['Report', 'Custom Range'], ['Property', propertyLabel], ['Range', `${customFrom} to ${customTo}`],
-          ['Total Assets', rows.length], ['Added', addedInRange.length], ['Disposed', disposedInRange.length],
-          ['Movements Logged', movementsInRange.length], ['Counts Logged', countsInRange.length],
-          ['Discrepancies', discrepanciesInRange.length], ['Maintenance Due', maintenanceDueInRange.length],
-        ],
-        [
-          { name: 'Assets Added', rows: addedInRange },
-          { name: 'Disposed', rows: disposedInRange },
-          { name: 'Movements', rows: movementsInRange },
-          { name: 'Discrepancies', rows: discrepanciesInRange },
-        ]
-      )
-    }
-  }
-
-  return (
-    <div>
-      <div className="flex items-start justify-between flex-wrap gap-3 mb-1">
-        <h1 className="font-display text-2xl">Reports</h1>
-        <button onClick={exportCurrentReport}
-          className="flex items-center gap-2 px-3.5 py-2 text-sm rounded-md border border-hairline bg-surface hover:bg-hairline/20 transition-colors">
-          {ICONS.download} Export {TABS.find(t => t.key === tab)?.label} Report
-        </button>
-      </div>
-      <p className="text-sm text-muted mb-4">
-        {currentPropertyId === 'all' ? 'All properties' : currentProperty?.name}
-      </p>
-
-      <div className="flex gap-1 mb-4 border-b border-hairline">
-        {TABS.map(t => (
-          <button key={t.key} onClick={() => setTab(t.key)}
-            className={`flex items-center gap-1.5 px-4 py-2 text-sm -mb-px border-b-2 transition-colors ${tab === t.key ? 'border-theme-accent text-ink' : 'border-transparent text-muted hover:text-ink'}`}>
-            <span className={tab === t.key ? 'text-theme-accent' : ''}>{t.icon}</span>
-            {t.label}
-          </button>
+    <>
+      <div role="img" aria-label={ariaLabel} style={{ display: 'flex', gap: many ? 3 : 12, alignItems: 'flex-end', height, marginTop: 16, borderBottom: '1px solid #D6D2CA', padding: '0 4px' }}>
+        {data.map((d, i) => (
+          <div key={i} title={`${labelOf(d)}: ${nf(d.value)}`} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, minWidth: 0 }}>
+            {!many && <span style={{ fontSize: 13, fontWeight: 600 }}>{nf(d.value)}</span>}
+            <div style={{ width: '100%', maxWidth: 56, height: d.value ? Math.max(4, (d.value / max) * (height - 30)) : 2, background: d.value ? (dim(d) ? '#9DBBD1' : C.accent) : C.grey, borderRadius: d.value ? '4px 4px 0 0' : 0 }} />
+          </div>
         ))}
       </div>
-
-      <div className="flex items-center gap-2 mb-2 flex-wrap">
-        {tab === 'daily' && (
-          <>
-            <button onClick={() => setDayFilter(iso(addDays(new Date(dayFilter), -1)))}
-              className="px-2.5 py-1.5 text-sm border border-hairline rounded hover:bg-hairline/20">‹</button>
-            <input type="date" value={dayFilter} onChange={e => setDayFilter(e.target.value)} className="input w-auto" />
-            <button onClick={() => setDayFilter(iso(addDays(new Date(dayFilter), 1)))}
-              className="px-2.5 py-1.5 text-sm border border-hairline rounded hover:bg-hairline/20">›</button>
-            {dayFilter !== actualToday && (
-              <button onClick={() => setDayFilter(actualToday)} className="text-sm text-theme-accent underline">Today</button>
-            )}
-          </>
-        )}
-        {tab === 'weekly' && (
-          <>
-            <button onClick={() => setWeekAnchor(iso(addDays(new Date(weekAnchor), -7)))}
-              className="px-2.5 py-1.5 text-sm border border-hairline rounded hover:bg-hairline/20">‹</button>
-            <input type="date" value={weekAnchor} onChange={e => setWeekAnchor(e.target.value)} className="input w-auto" />
-            <button onClick={() => setWeekAnchor(iso(addDays(new Date(weekAnchor), 7)))}
-              className="px-2.5 py-1.5 text-sm border border-hairline rounded hover:bg-hairline/20">›</button>
-            {weekAnchor !== actualToday && (
-              <button onClick={() => setWeekAnchor(actualToday)} className="text-sm text-theme-accent underline">This week</button>
-            )}
-          </>
-        )}
-        {tab === 'monthly' && (
-          <>
-            <button onClick={() => {
-              const d = new Date(`${monthFilter}-01`); d.setMonth(d.getMonth() - 1)
-              setMonthFilter(d.toISOString().slice(0, 7))
-            }} className="px-2.5 py-1.5 text-sm border border-hairline rounded hover:bg-hairline/20">‹</button>
-            <input type="month" value={monthFilter} onChange={e => setMonthFilter(e.target.value)} className="input w-auto" />
-            <button onClick={() => {
-              const d = new Date(`${monthFilter}-01`); d.setMonth(d.getMonth() + 1)
-              setMonthFilter(d.toISOString().slice(0, 7))
-            }} className="px-2.5 py-1.5 text-sm border border-hairline rounded hover:bg-hairline/20">›</button>
-            {monthFilter !== actualToday.slice(0, 7) && (
-              <button onClick={() => setMonthFilter(actualToday.slice(0, 7))} className="text-sm text-theme-accent underline">This month</button>
-            )}
-          </>
-        )}
-        {(tab === 'custom' || tab === 'transfers') && (
-          <>
-            <label className="flex items-center gap-1.5 text-sm text-muted">
-              From <input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)} className="input w-auto" />
-            </label>
-            <label className="flex items-center gap-1.5 text-sm text-muted">
-              To <input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)} className="input w-auto" />
-            </label>
-          </>
-        )}
-        {tab === 'transfers' && currentPropertyId !== 'all' && (
-          <select value={transferDir} onChange={e => setTransferDir(e.target.value)} className="input w-auto">
-            <option value="all">Incoming and outgoing</option>
-            <option value="outgoing">Outgoing only</option>
-            <option value="incoming">Incoming only</option>
-          </select>
-        )}
-
-        <select value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)} className="input w-auto ml-auto">
-          <option value="">All categories</option>
-          {lookups?.categories.map(c => <option key={c.id} value={c.name}>{c.name}</option>)}
-        </select>
+      <div style={{ display: 'flex', gap: many ? 3 : 12, padding: '8px 4px 0', fontSize: many ? 10 : 13, color: C.muted, textAlign: 'center' }}>
+        {data.map((d, i) => <span key={i} style={{ flex: 1, minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap' }}>{many && i % Math.ceil(data.length / 10) ? '' : labelOf(d)}</span>)}
       </div>
+    </>
+  )
+}
 
-      <p className="text-sm text-muted mb-6 font-medium">
-        {tab === 'daily' && niceDate(dayFilter)}
-        {tab === 'weekly' && `Week of ${niceMonthDay(weekStart)} – ${niceMonthDay(weekEnd)}, ${weekEnd.slice(0, 4)}`}
-        {tab === 'monthly' && niceMonthYear(monthStart)}
-        {(tab === 'custom' || tab === 'transfers') && `${niceMonthDay(customFrom)} – ${niceMonthDay(customTo)}, ${customTo.slice(0, 4)}`}
-      </p>
+function Stack({ parts, height = 14, labels = false, onPick }) {
+  const total = parts.reduce((s, p) => s + p.value, 0)
+  if (!total) return <div style={{ height, borderRadius: height / 2, background: C.track }} />
+  return (
+    <div role="img" aria-label={parts.map(p => `${p.label} ${nf(p.value)}`).join(', ')} style={{ display: 'flex', height, borderRadius: Math.min(8, height / 2), overflow: 'hidden', background: C.track, fontSize: 13, fontWeight: 600 }}>
+      {parts.filter(p => p.value > 0).map(p => (
+        <div key={p.label} onClick={onPick ? () => onPick(p) : undefined} title={`${p.label}: ${nf(p.value)}`}
+          style={{ width: `${(p.value / total) * 100}%`, background: p.color, color: p.text || C.ink, display: 'flex', alignItems: 'center', paddingLeft: labels ? 10 : 0, overflow: 'hidden', whiteSpace: 'nowrap', cursor: onPick ? 'pointer' : 'default' }}>
+          {labels && (p.value / total > 0.12 ? `${p.label} ${nf(p.value)}` : nf(p.value))}
+        </div>
+      ))}
+    </div>
+  )
+}
 
-      {tab === 'daily' && (
-        <div>
-          <div className="grid grid-cols-3 gap-4 mb-6">
-            <KPI iconKey="assets" label="Total Assets" value={rows.length} />
-            <KPI iconKey="added" label="Assets Added Today" value={addedToday.length} />
-            <KPI iconKey="maintenance" label="Maintenance Due Today" value={maintenanceDueBetween(today, today).length} tone={maintenanceDueBetween(today, today).length ? TONE.gold : undefined} />
-            <KPI iconKey="movement" label="Movements Logged Today" value={movementsBetween(today, today).length} />
-            <KPI iconKey="count" label="Counts Logged Today" value={countsBetween(today, today).length} />
-            <KPI iconKey="discrepancy" label="Discrepancies Today" value={discrepanciesBetween(today, today).length} tone={discrepanciesBetween(today, today).length ? TONE.danger : undefined} />
+const Legend = ({ parts }) => (
+  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 10, fontSize: 13, color: C.muted }}>
+    {parts.map(p => <span key={p.label}><span className="sw" style={{ background: p.color, border: p.color === C.track ? '1px solid #C9C4BB' : 0 }} />{p.label} {nf(p.value)}</span>)}
+  </div>
+)
+
+function HBars({ rows, total }) {
+  const max = Math.max(1, ...rows.map(r => r.value))
+  if (!rows.length) return <p className="lbl">Nothing recorded in this period.</p>
+  return (
+    <div role="img" aria-label={rows.map(r => `${r.label} ${r.value}`).join(', ')} style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 14 }}>
+      {rows.map(r => (
+        <div key={r.label}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}><span>{r.label}</span><strong>{nf(r.value)}{total ? ` · ${Math.round((r.value / total) * 100)}%` : ''}</strong></div>
+          <div style={{ marginTop: 4, height: 10, borderRadius: 5, background: C.track }}><div style={{ width: `${(r.value / max) * 100}%`, height: '100%', borderRadius: 5, background: r.color || C.accent }} /></div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// a table card that shows the first rows and a "Show all" link
+function TableCard({ title, count, right, columns, rows, empty, first = 8, id, footNote }) {
+  const [all, setAll] = useState(false)
+  useEffect(() => setAll(false), [rows.length])
+  const shown = all ? rows : rows.slice(0, first)
+  return (
+    <section id={id} className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        <h2>{title} {count != null && <span style={{ fontWeight: 400, color: C.muted }}>({nf(count)})</span>}</h2>
+        {right}
+      </div>
+      {rows.length === 0
+        ? <p className="lbl" style={{ padding: '12px 0' }}>{empty}</p>
+        : (
+          <div style={{ overflowX: 'auto' }}>
+            <table>
+              <thead><tr>{columns.map(c => <th key={c.h} style={c.thStyle}>{c.h}</th>)}</tr></thead>
+              <tbody>{shown.map((r, i) => <tr key={r.key ?? i}>{columns.map(c => <td key={c.h} style={c.style}>{c.cell(r)}</td>)}</tr>)}</tbody>
+            </table>
           </div>
-
-          <Panel title="Assets Added Today"
-            action={addedToday.length > 0 && <ExportButton onClick={() => downloadCsv('assets_added_today.csv', addedToday)} />}>
-            <ReportTable rows={addedToday} empty="No assets added today." />
-          </Panel>
-
-          <Panel title="Movements Logged Today"
-            action={movementsBetween(today, today).length > 0 && <ExportButton onClick={() => downloadCsv('movements_today.csv', movementsBetween(today, today))} />}>
-            <div className="overflow-x-auto border border-hairline rounded">
-              <table className="w-full text-sm">
-                <thead className="bg-theme-active text-theme-text text-xs uppercase tracking-wide">
-                  <tr>{['Asset', 'Type', 'From', 'To', 'Reason'].map(h => <th key={h} className="text-left px-3 py-2 font-medium">{h}</th>)}</tr>
-                </thead>
-                <tbody>
-                  {movementsBetween(today, today).map(m => (
-                    <tr key={m.id} className="border-t border-hairline">
-                      <td className="px-3 py-2">{m.asset_code} — {m.asset_name}</td>
-                      <td className="px-3 py-2">{m.movement_type}</td>
-                      <td className="px-3 py-2">{m.from_location}</td>
-                      <td className="px-3 py-2">{m.to_location}</td>
-                      <td className="px-3 py-2">{m.reason}</td>
-                    </tr>
-                  ))}
-                  {movementsBetween(today, today).length === 0 && <tr><td colSpan={5} className="px-3 py-6 text-center text-muted">No movements today.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </Panel>
+        )}
+      {(rows.length > first || footNote) && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, fontSize: 13, color: C.muted }}>
+          <span>{rows.length > first ? `Showing ${nf(shown.length)} of ${nf(rows.length)}` : ''}{footNote ? `${rows.length > first ? ' · ' : ''}${footNote}` : ''}</span>
+          {rows.length > first && <button className="lnk no-print" onClick={() => setAll(v => !v)}>{all ? 'Show fewer' : `Show all ${nf(rows.length)} →`}</button>}
         </div>
       )}
+    </section>
+  )
+}
 
-      {tab === 'weekly' && (
-        <div>
-          <div className="grid grid-cols-3 gap-4 mb-6">
-            <KPI iconKey="assets" label="Total Assets" value={rows.length} />
-            <KPI iconKey="added" label="Added This Week" value={addedThisWeek.length} />
-            <KPI iconKey="operational" label="Operational" value={rows.filter(r => r.status === 'Active').length} tone={TONE.success} />
-            <KPI iconKey="deployed" label="Deployed" value={rows.filter(r => r.status === 'In Use').length} />
-            <KPI iconKey="maintenance" label="Under Maintenance" value={rows.filter(r => r.status === 'Under Maintenance').length} tone={TONE.gold} />
-            <KPI iconKey="movement" label="Movements This Week" value={movementsBetween(weekStart, weekEnd).length} />
-          </div>
+function Field({ label, children }) {
+  return <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">{label}</span>{children}</div>
+}
+function Select({ label, value, onChange, options, all }) {
+  return (
+    <Field label={label}>
+      <select className="sel" value={value} onChange={e => onChange(e.target.value)} aria-label={label}>
+        <option value="">{all}</option>
+        {options.map(o => typeof o === 'string' ? <option key={o} value={o}>{o}</option> : <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    </Field>
+  )
+}
 
-          <Panel title="Assets Added — Last 7 Days">
-            <ResponsiveContainer width="100%" height={140}>
-              <BarChart data={dailyAddedTrend} margin={{ left: -20 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#DAD8D2" vertical={false} />
-                <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#66625A' }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fontSize: 11, fill: '#66625A' }} allowDecimals={false} axisLine={false} tickLine={false} width={28} />
-                <Tooltip formatter={(v) => [v, 'Assets added']} />
-                <Bar dataKey="count" fill="#9D9890" radius={[3, 3, 0, 0]} maxBarSize={28} />
-              </BarChart>
-            </ResponsiveContainer>
-          </Panel>
-
-          <div className="grid grid-cols-2 gap-6">
-            <Panel title="Status Summary">
-              <div className="space-y-1">
-                {STATUS_LIST.map(s => {
-                  const count = rows.filter(r => r.status === s).length
-                  const pct = rows.length ? Math.round((count / rows.length) * 100) : 0
-                  return (
-                    <div key={s} className="flex justify-between px-1 py-1.5 text-sm border-t border-hairline first:border-t-0">
-                      <span>{s}</span><span className="font-medium">{count} <span className="text-muted font-normal">({pct}%)</span></span>
-                    </div>
-                  )
-                })}
-              </div>
-            </Panel>
-            <Panel title="Warranty Expiring This Week">
-              <ul className="space-y-2 text-sm">
-                {warrantyExpiringBetween(weekStart, weekEnd).map(r => (
-                  <li key={r.id} className="flex justify-between"><span>{r.asset_code} — {r.asset_name}</span><span className="text-muted">{r.warranty_expiry}</span></li>
-                ))}
-                {warrantyExpiringBetween(weekStart, weekEnd).length === 0 && <li className="text-muted text-center py-4">None expiring this week.</li>}
-              </ul>
-            </Panel>
-          </div>
+function PeriodPicker({ options, period, setPeriod, custom, setCustom }) {
+  return (
+    <Field label="Period">
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div role="group" aria-label="Period" className="seg">
+          {options.map(p => <button key={p} type="button" aria-pressed={period === p} onClick={() => setPeriod(p)}>{PERIODS[p].label}</button>)}
         </div>
-      )}
+        {period === 'custom' && (
+          <span style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+            <input type="date" className="sel" value={custom.from} max={custom.to} onChange={e => setCustom(c => ({ ...c, from: e.target.value }))} aria-label="From date" />
+            <span className="lbl">to</span>
+            <input type="date" className="sel" value={custom.to} min={custom.from} onChange={e => setCustom(c => ({ ...c, to: e.target.value }))} aria-label="To date" />
+          </span>
+        )}
+      </div>
+    </Field>
+  )
+}
 
-      {tab === 'monthly' && (
-        <div>
-          <div className="grid grid-cols-3 gap-4 mb-6">
-            <KPI iconKey="assets" label="Total Assets" value={rows.length} />
-            <KPI iconKey="added" label="Added This Month" value={addedThisMonth.length} />
-            <KPI iconKey="disposed" label="Disposed This Month" value={disposedThisMonth.length} tone={disposedThisMonth.length ? TONE.danger : undefined} />
-            <KPI iconKey="movement" label="Movements This Month" value={movementsThisMonth.length} />
-            <KPI iconKey="warranty" label="Warranty Overdue" value={warrantyOverdue.length} tone={warrantyOverdue.length ? TONE.danger : undefined} />
-            <KPI iconKey="depreciation" label="Accumulated Depreciation" value={peso(totalDepreciationMonth)} />
-          </div>
+// ---------- export ----------
+function saveBlob(blob, name) {
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob); a.download = name
+  document.body.appendChild(a); a.click(); a.remove()
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+}
+function exportExcel(name, header, summary, sheets) {
+  const wb = XLSX.utils.book_new()
+  const top = [['Report', header.report], ['Period', header.period], ['Filters', header.filters], ['Exported', new Date().toLocaleString('en-US')], [], ['Figure', 'Value'], ...summary]
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(top), 'Summary')
+  sheets.forEach(s => { if (s.rows.length) XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(s.rows), s.name.slice(0, 31)) })
+  saveBlob(new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/octet-stream' }), `${name}.xlsx`)
+}
+function exportCsv(name, header, rows) {
+  const meta = `Report,${header.report}\nPeriod,${header.period}\nFilters,"${header.filters}"\n\n`
+  saveBlob(new Blob([meta + Papa.unparse(rows.length ? rows : [{ Note: 'No records in this period' }])], { type: 'text/csv;charset=utf-8;' }), `${name}.csv`)
+}
 
-          <Panel title="Category Summary"
-            action={Object.keys(categoryTotals).length > 0 && (
-              <ExportButton onClick={() => downloadCsv('category_summary.csv',
-                Object.entries(categoryTotals).map(([category, v]) => ({ category, count: v.count, purchase_cost: v.cost })))} />
-            )}>
-            <div className="grid grid-cols-2 gap-6">
-              <div className="overflow-x-auto border border-hairline rounded">
-                <table className="w-full text-sm">
-                  <thead className="bg-theme-active text-theme-text text-xs uppercase tracking-wide">
-                    <tr><th className="text-left px-3 py-2">Category</th><th className="text-left px-3 py-2">Count</th><th className="text-left px-3 py-2">Purchase Cost</th></tr>
-                  </thead>
-                  <tbody>
-                    {Object.entries(categoryTotals).map(([cat, v]) => (
-                      <tr key={cat} className="border-t border-hairline">
-                        <td className="px-3 py-2">{cat}</td>
-                        <td className="px-3 py-2">{v.count}</td>
-                        <td className="px-3 py-2">{peso(v.cost)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <ResponsiveContainer width="100%" height={Math.max(180, Object.keys(categoryTotals).length * 28)}>
-                <BarChart data={Object.entries(categoryTotals).map(([name, v]) => ({ name: name.replace(/^\W+\s*/, ''), count: v.count }))}
-                  layout="vertical" margin={{ left: 8, right: 16 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#DAD8D2" horizontal={false} />
-                  <XAxis type="number" tick={{ fontSize: 11, fill: '#66625A' }} allowDecimals={false} />
-                  <YAxis type="category" dataKey="name" width={130} tick={{ fontSize: 11, fill: '#24221E' }} />
-                  <Tooltip />
-                  <Bar dataKey="count" fill="#3A3733" radius={[0, 3, 3, 0]} barSize={14} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </Panel>
-
-          <div className="grid grid-cols-2 gap-6">
-            <Panel title="Top Locations by Asset Count">
-              <ul className="space-y-2 text-sm">
-                {topLocations.map(l => (
-                  <li key={l.name} className="flex justify-between"><span>{l.name}</span><span className="font-medium">{l.count}</span></li>
-                ))}
-                {topLocations.length === 0 && <li className="text-muted text-center py-4">No location data.</li>}
-              </ul>
-            </Panel>
-            <Panel title="Disposed This Month"
-              action={disposedThisMonth.length > 0 && <ExportButton onClick={() => downloadCsv('disposed_this_month.csv', disposedThisMonth)} />}>
-              <ul className="space-y-2 text-sm">
-                {disposedThisMonth.map(r => (
-                  <li key={r.id} className="flex justify-between"><span>{r.asset_code} — {r.asset_name}</span><span className="text-muted">{r.disposal_reason}</span></li>
-                ))}
-                {disposedThisMonth.length === 0 && <li className="text-muted text-center py-4">Nothing disposed this month.</li>}
-              </ul>
-            </Panel>
-          </div>
-
-          {discrepanciesThisMonth.length > 0 && (
-            <Panel title="Discrepancies This Month" action={<ExportButton onClick={() => downloadCsv('discrepancies_this_month.csv', discrepanciesThisMonth)} />}>
-              <ul className="space-y-2 text-sm">
-                {discrepanciesThisMonth.map(c => (
-                  <li key={c.id} className="flex justify-between">
-                    <span>{c.asset_code} — {c.asset_name}</span>
-                    <span className="text-danger">{c.discrepancy}</span>
-                  </li>
-                ))}
-              </ul>
-            </Panel>
-          )}
-        </div>
-      )}
-
-      {tab === 'custom' && (
-        <div>
-          <div className="grid grid-cols-3 gap-4 mb-6">
-            <KPI iconKey="assets" label="Total Assets" value={rows.length} />
-            <KPI iconKey="added" label="Assets Added" value={addedInRange.length} />
-            <KPI iconKey="disposed" label="Disposed" value={disposedInRange.length} tone={disposedInRange.length ? TONE.danger : undefined} />
-            <KPI iconKey="movement" label="Movements Logged" value={movementsInRange.length} />
-            <KPI iconKey="count" label="Counts Logged" value={countsInRange.length} />
-            <KPI iconKey="discrepancy" label="Discrepancies" value={discrepanciesInRange.length} tone={discrepanciesInRange.length ? TONE.danger : undefined} />
-          </div>
-
-          <Panel title="Assets Added in Range"
-            action={addedInRange.length > 0 && <ExportButton onClick={() => downloadCsv(`assets_added_${customFrom}_to_${customTo}.csv`, addedInRange)} />}>
-            <ReportTable rows={addedInRange} empty="No assets added in this range." />
-          </Panel>
-
-          <Panel title="Movements in Range"
-            action={movementsInRange.length > 0 && <ExportButton onClick={() => downloadCsv(`movements_${customFrom}_to_${customTo}.csv`, movementsInRange)} />}>
-            <div className="overflow-x-auto border border-hairline rounded">
-              <table className="w-full text-sm">
-                <thead className="bg-theme-active text-theme-text text-xs uppercase tracking-wide">
-                  <tr>{['Asset', 'Type', 'From', 'To', 'Reason'].map(h => <th key={h} className="text-left px-3 py-2 font-medium">{h}</th>)}</tr>
-                </thead>
-                <tbody>
-                  {movementsInRange.map(m => (
-                    <tr key={m.id} className="border-t border-hairline">
-                      <td className="px-3 py-2">{m.asset_code} — {m.asset_name}</td>
-                      <td className="px-3 py-2">{m.movement_type}</td>
-                      <td className="px-3 py-2">{m.from_location}</td>
-                      <td className="px-3 py-2">{m.to_location}</td>
-                      <td className="px-3 py-2">{m.reason}</td>
-                    </tr>
-                  ))}
-                  {movementsInRange.length === 0 && <tr><td colSpan={5} className="px-3 py-6 text-center text-muted">No movements in this range.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </Panel>
-
-          {discrepanciesInRange.length > 0 && (
-            <Panel title="Discrepancies in Range" action={<ExportButton onClick={() => downloadCsv(`discrepancies_${customFrom}_to_${customTo}.csv`, discrepanciesInRange)} />}>
-              <ul className="space-y-2 text-sm">
-                {discrepanciesInRange.map(c => (
-                  <li key={c.id} className="flex justify-between">
-                    <span>{c.asset_code} — {c.asset_name}</span>
-                    <span className="text-danger">{c.discrepancy}</span>
-                  </li>
-                ))}
-              </ul>
-            </Panel>
-          )}
-        </div>
-      )}
-
-      {tab === 'transfers' && (
-        <div>
-          <div className="grid grid-cols-3 gap-4 mb-6">
-            <KPI iconKey="movement" label="Total Transfers" value={transfersInRange.length} />
-            <KPI iconKey="deployed" label="In Transit" value={trInTransit.length} tone={trInTransit.length ? TONE.gold : undefined} />
-            <KPI iconKey="operational" label="Received" value={trReceived.length} tone={trReceived.length ? TONE.success : undefined} />
-            <KPI iconKey="discrepancy" label="Cancelled" value={trCancelled.length} tone={trCancelled.length ? TONE.danger : undefined} />
-            <KPI iconKey="depreciation" label="Average Days to Receive" value={trAvgDays === null ? '—' : trAvgDays.toFixed(1)} />
-            <KPI iconKey="count" label="Verified by QR Scan" value={trQrPct === null ? '—' : `${trQrPct}%`} />
-          </div>
-
-          {stillInTransit.length > 0 && (
-            <Panel title="Still in transit now">
-              <ul className="space-y-2 text-sm">
-                {stillInTransit.map(t => {
-                  const days = daysBetweenTs(t.sent_at, new Date())
-                  return (
-                    <li key={t.id} className="flex items-center justify-between gap-3">
-                      <span>{t.transfer_code} · {t.asset_code} — {t.asset_name} · {t.from_property_name} → {t.to_property_name}</span>
-                      <span className={`whitespace-nowrap ${days > 3 ? 'text-danger font-medium' : 'text-muted'}`}>
-                        {days < 1 ? 'less than a day' : `${Math.floor(days)} day${Math.floor(days) === 1 ? '' : 's'}`} waiting{days > 3 ? ' — follow up' : ''}
-                      </span>
-                    </li>
-                  )
-                })}
-              </ul>
-            </Panel>
-          )}
-
-          <Panel title="Transfers by route">
-            <div className="overflow-x-auto border border-hairline rounded">
-              <table className="w-full text-sm">
-                <thead className="bg-theme-active text-theme-text text-xs uppercase tracking-wide">
-                  <tr>{['Route', 'Transfers', 'Received', 'In transit', 'Cancelled', 'Qty'].map(h => <th key={h} className="text-left px-3 py-2 font-medium">{h}</th>)}</tr>
-                </thead>
-                <tbody>
-                  {routeRows.map(r => (
-                    <tr key={r.route} className="border-t border-hairline">
-                      <td className="px-3 py-2">{r.route}</td><td className="px-3 py-2">{r.transfers}</td><td className="px-3 py-2">{r.received}</td>
-                      <td className="px-3 py-2">{r.in_transit}</td><td className="px-3 py-2">{r.cancelled}</td><td className="px-3 py-2">{r.qty}</td>
-                    </tr>
-                  ))}
-                  {routeRows.length === 0 && <tr><td colSpan={6} className="px-3 py-6 text-center text-muted">No transfers in this range.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </Panel>
-
-          <Panel title="Transfer details"
-            action={transfersInRange.length > 0 && <ExportButton onClick={() => downloadCsv(`asset_transfers_${customFrom}_to_${customTo}.csv`, transferExportRows(transfersInRange))} />}>
-            <div className="overflow-x-auto border border-hairline rounded">
-              <table className="w-full text-sm">
-                <thead className="bg-theme-active text-theme-text text-xs uppercase tracking-wide">
-                  <tr>{['Transfer', 'Sent', 'Asset', 'Qty', 'From', 'To', 'Status', 'Sent by', 'Received by', 'Verified (send / receive)', 'Days'].map(h => <th key={h} className="text-left px-3 py-2 font-medium whitespace-nowrap">{h}</th>)}</tr>
-                </thead>
-                <tbody>
-                  {transfersInRange.map(t => (
-                    <tr key={t.id} className="border-t border-hairline">
-                      <td className="px-3 py-2 whitespace-nowrap font-medium">{t.transfer_code}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{new Date(t.sent_at).toLocaleString()}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.asset_code} — {t.asset_name}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{num(t.qty)}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.from_property_name}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.to_property_name}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.status}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.sent_by_name}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.received_by_name}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{t.send_verified_method ? (t.send_verified_method === 'qr' ? 'QR' : 'typed') : '—'} / {t.receive_verified_method ? (t.receive_verified_method === 'qr' ? 'QR' : 'typed') : '—'}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">{daysBetweenTs(t.sent_at, t.received_at || t.cancelled_at || new Date()).toFixed(1)}</td>
-                    </tr>
-                  ))}
-                  {transfersInRange.length === 0 && <tr><td colSpan={11} className="px-3 py-6 text-center text-muted">No transfers in this range.</td></tr>}
-                </tbody>
-                {transfersInRange.length > 0 && (
-                  <tfoot>
-                    <tr className="border-t-2 border-theme-accent bg-theme-bg font-medium">
-                      <td className="px-3 py-2" colSpan={3}>Total · {transfersInRange.length} {transfersInRange.length === 1 ? 'transfer' : 'transfers'}</td>
-                      <td className="px-3 py-2">{num(transfersInRange.reduce((sum, t) => sum + Number(t.qty || 0), 0))}</td>
-                      <td className="px-3 py-2" colSpan={7}></td>
-                    </tr>
-                  </tfoot>
-                )}
-              </table>
-            </div>
-          </Panel>
+function ExportMenu({ onExcel, onCsv }) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+  useEffect(() => {
+    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
+    document.addEventListener('mousedown', close)
+    return () => document.removeEventListener('mousedown', close)
+  }, [])
+  const item = { display: 'block', width: '100%', textAlign: 'left', padding: '10px 14px', fontSize: 14, background: '#fff', border: 0, cursor: 'pointer', color: C.ink }
+  return (
+    <div ref={ref} style={{ position: 'relative' }}>
+      <button type="button" onClick={() => setOpen(v => !v)} aria-expanded={open}
+        style={{ font: 'inherit', fontSize: 14, fontWeight: 600, padding: '10px 16px', minHeight: 44, border: 0, borderRadius: 8, background: C.accent, color: '#fff', cursor: 'pointer' }}>
+        Export ▾ PDF or Excel
+      </button>
+      {open && (
+        <div role="menu" style={{ position: 'absolute', right: 0, top: 'calc(100% + 6px)', zIndex: 20, minWidth: 230, background: '#fff', border: '1px solid #E4E1DB', borderRadius: 10, boxShadow: '0 8px 24px rgba(0,0,0,.12)', overflow: 'hidden' }}>
+          <button role="menuitem" style={item} onClick={() => { setOpen(false); onExcel() }}>Excel workbook (.xlsx)</button>
+          <button role="menuitem" style={item} onClick={() => { setOpen(false); onCsv() }}>CSV (main table)</button>
+          <button role="menuitem" style={item} onClick={() => { setOpen(false); setTimeout(() => window.print(), 50) }}>PDF <span style={{ color: C.muted }}>— choose “Save as PDF”</span></button>
         </div>
       )}
     </div>
+  )
+}
+
+// ---------- asset helpers ----------
+const IN_USE = ['Active', 'In Use']
+const GONE = ['Disposed', 'Retired']
+const POOR = ['Damaged', 'Poor', 'For Repair']
+const placeOf = (a) => (a ? (a.actual_location || a.location || '') : '')
+const isRepair = (m) => /corrective/i.test(m.maintenance_type || '') || !!m.breakdown_date || !!m.problem
+
+const TABS = [
+  { key: 'overview', label: 'Overview' },
+  { key: 'transfers', label: 'Transfers' },
+  { key: 'maintenance', label: 'Maintenance' },
+  { key: 'disposals', label: 'Disposals' },
+  { key: 'count', label: 'Physical count' },
+]
+
+export default function Reports({ setPage }) {
+  const { properties, currentPropertyId, currentProperty, selectProperty, isLocked } = useProperty()
+  const { lookups } = useLookups()
+  const [data, setData] = useState(null)
+  const [tab, setTab] = useState(() => { try { return sessionStorage.getItem('ars_report_tab') || 'overview' } catch { return 'overview' } })
+  useEffect(() => { try { sessionStorage.setItem('ars_report_tab', tab) } catch { /* ignore */ } }, [tab])
+
+  const load = async () => {
+    const [a, pl, mv, pi, tr, ml, dl] = await Promise.all([
+      supabase.from('assets_computed').select('*'),
+      supabase.from('purchase_log_computed').select('*'),
+      supabase.from('movement_log_computed').select('*'),
+      supabase.from('physical_inventory_computed').select('*'),
+      supabase.from('asset_transfers_computed').select('*'),
+      supabase.from('maintenance_log_computed').select('*'),
+      supabase.from('disposal_log_computed').select('*'),
+    ])
+    setData({ assets: a.data || [], purchases: pl.data || [], moves: mv.data || [], counts: pi.data || [], transfers: tr.data || [], maint: ml.data || [], disposals: dl.data || [], at: new Date() })
+  }
+  useEffect(() => { load() }, [])
+
+  if (!data) return <div className="text-muted text-sm">Loading reports…</div>
+
+  const openAsset = (code) => setPage && openWithFilter(setPage, 'assets', { query: code, open: code })
+  const go = (page, filter) => setPage && (filter ? openWithFilter(setPage, page, filter) : setPage(page))
+  const propName = currentPropertyId === 'all' ? 'all properties' : (currentProperty?.name || 'this property')
+  const propSelect = (
+    <Field label="Property">
+      <select className="sel" value={String(currentPropertyId)} disabled={isLocked} aria-label="Property"
+        onChange={e => selectProperty(e.target.value === 'all' ? 'all' : Number(e.target.value))}>
+        <option value="all">All properties</option>
+        {properties.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+      </select>
+    </Field>
+  )
+  const ctx = { data, lookups, currentPropertyId, propName, propSelect, openAsset, go }
+
+  return (
+    <div className="rpt" style={{ display: 'flex', flexDirection: 'column', gap: 20, maxWidth: 1240 }}>
+      <Body tab={tab} setTab={setTab} ctx={ctx} />
+    </div>
+  )
+}
+
+// The header, tabs and the active report share the export functions, so the active report hands them up.
+function Body({ tab, setTab, ctx }) {
+  const exporter = useRef(null)
+  const Report = { overview: Overview, transfers: Transfers, maintenance: Maintenance, disposals: Disposals, count: Count }[tab]
+  return (
+    <>
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-end', gap: 16 }}>
+        <div>
+          <h1 style={{ margin: 0, fontFamily: "'Space Grotesk', Inter, sans-serif", fontSize: 32, fontWeight: 600 }}>Reports</h1>
+          <p style={{ margin: '4px 0 0', fontSize: 14, color: C.muted }}>See what you own, where it is, and what changed.</p>
+        </div>
+        <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="sel" style={{ cursor: 'pointer' }} onClick={() => window.print()}>Print</button>
+          <ExportMenu onExcel={() => exporter.current?.excel()} onCsv={() => exporter.current?.csv()} />
+        </div>
+      </div>
+
+      <nav role="tablist" aria-label="Report type" className="no-print" style={{ display: 'flex', gap: 4, flexWrap: 'wrap', borderBottom: '1px solid #E4E1DB' }}>
+        {TABS.map(t => <button key={t.key} role="tab" className="tab" aria-selected={tab === t.key} onClick={() => setTab(t.key)}>{t.label}</button>)}
+      </nav>
+
+      <Report key={tab} ctx={ctx} exporter={exporter} />
+
+      <p className="lbl" style={{ textAlign: 'center' }}>Exports include the report type, period and filters shown above, so printed copies are never ambiguous.</p>
+    </>
+  )
+}
+
+// shared: filter bar wrapper + "Showing …" sentence
+const FilterBar = ({ children, onReset }) => (
+  <div className="card no-print" style={{ padding: 16, display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'flex-end' }}>
+    {children}
+    <button className="lnk" style={{ fontSize: 14, padding: '10px 4px' }} onClick={onReset}>Reset filters</button>
+  </div>
+)
+const filterText = (pairs) => pairs.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'none'
+const Showing = ({ what, extra }) => <p style={{ margin: 0, fontSize: 15 }}>Showing <strong>{what}</strong>{extra}</p>
+
+function usePeriod(initial, defaultCustomDays = 30) {
+  const today = isoOf(new Date())
+  const [period, setPeriod] = useState(initial)
+  const [custom, setCustom] = useState({ from: addDays(today, -(defaultCustomDays - 1)), to: today })
+  return { period, setPeriod, custom, setCustom }
+}
+
+// ============================================================ OVERVIEW
+function Overview({ ctx, exporter }) {
+  const { data, lookups, currentPropertyId, propName, openAsset, go } = ctx
+  const P = usePeriod('week')
+  const [f, setF] = useState({ category: '', location: '', status: '' })
+  const [show, setShow] = useState('')
+  const r = rangeOf(P.period, P.custom)
+  const prevLabel = PERIODS[P.period].prev
+
+  const scope = (x) => currentPropertyId === 'all' || x.property_id === currentPropertyId
+  const assetById = useMemo(() => Object.fromEntries(data.assets.map(a => [a.id, a])), [data.assets])
+  const assetOk = (a) => !!a && scope(a) && (!f.category || a.category === f.category) && (!f.location || placeOf(a) === f.location) && (!f.status || a.status === f.status)
+  const assets = data.assets.filter(assetOk)
+
+  // ---- right now ----
+  const byStatus = (list) => assets.filter(a => list.includes(a.status)).length
+  const snap = {
+    total: assets.length, inUse: byStatus(IN_USE), avail: byStatus(['Available']), maint: byStatus(['Under Maintenance']),
+    transit: byStatus(['In Transit']), damaged: byStatus(['Damaged']), missing: byStatus(['Missing']), gone: byStatus(GONE),
+  }
+  const parts = [
+    { label: 'In use', value: snap.inUse, color: C.accent },
+    { label: 'Available', value: snap.avail, color: '#9DBBD1' },
+    { label: 'Under maintenance', value: snap.maint, color: C.amber },
+    { label: 'In transit', value: snap.transit, color: '#D8B98F' },
+    { label: 'Damaged', value: snap.damaged, color: C.rust },
+    { label: 'Missing', value: snap.missing, color: C.warn },
+    { label: 'Retired / disposed', value: snap.gone, color: C.grey },
+  ].filter(p => p.value > 0)
+  const pct = (n) => (snap.total ? `${Math.round((n / snap.total) * 100)}% of assets` : '—')
+
+  // ---- events ----
+  const events = useMemo(() => {
+    const out = []
+    data.purchases.forEach(p => out.push({ d: p.purchase_date, type: 'Added', asset_id: p.asset_id, code: p.asset_code, name: p.asset_name, details: `${nf(p.qty)} pc${Number(p.qty) === 1 ? '' : 's'} · ${p.supplier || p.acquisition_type || 'New purchase'}`, by: p.logged_by_name, key: `p${p.id}` }))
+    data.moves.forEach(m => out.push({ d: m.movement_date, type: 'Moved', asset_id: m.asset_id, code: m.asset_code, name: m.asset_name, details: `${m.from_location || '—'} → ${m.to_location || '—'}`, by: m.authorized_by_name, key: `m${m.id}` }))
+    data.maint.filter(m => m.pms_status === 'COMPLETED' && m.completed_date).forEach(m => out.push({ d: m.completed_date, type: 'Maintenance', asset_id: m.asset_id, code: m.asset_code, name: m.asset_name, details: `${m.maintenance_type || 'Maintenance'} done${m.problem ? ` · ${m.problem}` : ''}`, by: m.technician, key: `x${m.id}` }))
+    data.counts.forEach(c => {
+      const qty = c.discrepancy && c.discrepancy !== 'No Discrepancy'
+      const loc = c.actual_location && (c.previous_location || c.registered_location) && c.actual_location !== (c.previous_location || c.registered_location)
+      if (qty || loc) out.push({ d: c.inventory_date, type: 'Count mismatch', asset_id: c.asset_id, code: c.asset_code, name: c.asset_name, details: qty ? c.discrepancy : `Expected ${c.previous_location || c.registered_location}, found ${c.actual_location}`, by: c.verified_by, key: `c${c.id}` })
+    })
+    data.disposals.forEach(x => out.push({ d: x.disposal_date, type: 'Disposed', asset_id: x.asset_id, code: x.asset_code, name: x.asset_name, details: `${x.disposal_reason || 'Disposed'} · ${nf(x.qty)} pc${Number(x.qty) === 1 ? '' : 's'}`, by: x.logged_by_name, key: `d${x.id}` }))
+    return out
+  }, [data])
+  const evOk = (e) => assetOk(assetById[e.asset_id])
+  const inP = events.filter(e => evOk(e) && inRange(e.d, r.from, r.to))
+  const inPrev = events.filter(e => evOk(e) && inRange(e.d, r.pFrom, r.pTo))
+  const cnt = (list, t) => list.filter(e => e.type === t).length
+  const activity = inP.filter(e => !show || e.type === show).sort((a, b) => (b.d || '').localeCompare(a.d || '') || b.key.localeCompare(a.key))
+    .map(e => ({ ...e, location: placeOf(assetById[e.asset_id]) }))
+
+  // ---- added per day / month ----
+  const len = daysBetween(r.from, r.to) + 1
+  const byMonth = len > 62
+  const addedEvents = inP.filter(e => e.type === 'Added')
+  const buckets = []
+  if (byMonth) {
+    for (let d = parse(r.from); isoOf(d) <= r.to; d.setMonth(d.getMonth() + 1, 1)) {
+      const key = isoOf(d).slice(0, 7)
+      buckets.push({ key, value: addedEvents.filter(e => e.d.slice(0, 7) === key).length })
+    }
+  } else {
+    for (let d = r.from; d <= r.to; d = addDays(d, 1)) buckets.push({ key: d, value: addedEvents.filter(e => e.d === d).length })
+  }
+
+  // ---- warranty ----
+  const in30 = addDays(r.today, 30)
+  const expiring = assets.filter(a => !GONE.includes(a.status) && inRange(a.warranty_expiry, r.today, in30)).sort((a, b) => a.warranty_expiry.localeCompare(b.warranty_expiry))
+  const noWarranty = assets.filter(a => !GONE.includes(a.status) && !a.warranty_expiry).length
+
+  const goActivity = (t) => { setShow(t); setTimeout(() => document.getElementById('rpt-activity')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30) }
+  const periodText = describeRange(P.period, r)
+  const filters = filterText([['Property', propName], ['Category', f.category], ['Location', f.location], ['Status', f.status]])
+  const otherFilters = filterText([['Category', f.category], ['Location', f.location], ['Status', f.status]])
+
+  exporter.current = {
+    excel: () => exportExcel(`Report_Overview_${r.from}_${r.to}`, { report: 'Overview', period: periodText, filters },
+      [['Total assets', snap.total], ['In use', snap.inUse], ['Under maintenance', snap.maint], ['Missing', snap.missing], ['Retired / disposed', snap.gone],
+        ['Assets added', cnt(inP, 'Added')], ['Assets moved', cnt(inP, 'Moved')], ['Disposed', cnt(inP, 'Disposed')], ['Count mismatches', cnt(inP, 'Count mismatch')],
+        [`Added (${prevLabel})`, cnt(inPrev, 'Added')], [`Moved (${prevLabel})`, cnt(inPrev, 'Moved')], [`Disposed (${prevLabel})`, cnt(inPrev, 'Disposed')], [`Count mismatches (${prevLabel})`, cnt(inPrev, 'Count mismatch')]],
+      [{ name: 'Activity', rows: activity.map(e => ({ Date: e.d, 'Asset ID': e.code, Asset: e.name, Activity: e.type, Details: e.details, Location: e.location, By: e.by || '' })) },
+        { name: 'Assets', rows: assets.map(a => ({ 'Asset ID': a.asset_code, 'Asset No.': a.asset_number, Asset: a.asset_name, Property: a.property_name, Category: a.category, Location: placeOf(a), Status: a.status, Condition: a.condition, 'Warranty expiry': a.warranty_expiry })) }]),
+    csv: () => exportCsv(`Report_Overview_${r.from}_${r.to}`, { report: 'Overview', period: periodText, filters }, activity.map(e => ({ Date: e.d, 'Asset ID': e.code, Asset: e.name, Activity: e.type, Details: e.details, Location: e.location, By: e.by || '' }))),
+  }
+
+  const statuses = (lookups?.statuses || []).map(s => s.name)
+  const categories = (lookups?.categories || []).map(c => c.name)
+  const locations = (lookups?.locations || []).map(l => l.name)
+  const change = [
+    { t: 'Added', label: 'Assets added', note: 'New items registered.', link: (n) => `View ${n} ${n === 1 ? 'asset' : 'assets'} →` },
+    { t: 'Moved', label: 'Assets moved', note: 'Changed room, department or property.', link: (n) => `View ${n} ${n === 1 ? 'move' : 'moves'} →` },
+    { t: 'Disposed', label: 'Disposed', note: 'Sold, scrapped or written off.', link: (n) => `View ${n} ${n === 1 ? 'disposal' : 'disposals'} →` },
+    { t: 'Count mismatch', label: 'Count mismatches', note: 'Physical count didn’t match the system record.', link: (n) => `Review ${n} ${n === 1 ? 'item' : 'items'} →`, bad: true },
+  ]
+
+  return (
+    <>
+      <FilterBar onReset={() => { setF({ category: '', location: '', status: '' }); P.setPeriod('week'); setShow('') }}>
+        <PeriodPicker options={['today', 'week', 'month', 'custom']} {...P} />
+        {ctx.propSelect}
+        <Select label="Category" value={f.category} onChange={v => setF(s => ({ ...s, category: v }))} options={categories} all="All categories" />
+        <Select label="Location" value={f.location} onChange={v => setF(s => ({ ...s, location: v }))} options={locations} all="All locations" />
+        <Select label="Status" value={f.status} onChange={v => setF(s => ({ ...s, status: v }))} options={statuses} all="All statuses" />
+      </FilterBar>
+
+      <Showing what={periodText} extra={<> for {propName}{otherFilters !== 'none' ? ` (${otherFilters})` : ''}. Compared with {prevLabel} ({describePrev(P.period, r)}).</>} />
+
+      <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'baseline' }}>
+          <h2>Right now</h2>
+          <span className="lbl">Snapshot as of {data.at.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })} · doesn’t change with the period</span>
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
+          {[
+            { label: 'Total assets', v: snap.total, note: 'Everything registered, all statuses', page: 'assets' },
+            { label: 'In use', v: snap.inUse, note: `${pct(snap.inUse)} · Active or in use` },
+            { label: 'Under maintenance', v: snap.maint, note: 'Out for repair or servicing' },
+            { label: 'Missing', v: snap.missing, note: snap.missing ? 'Marked missing · review →' : 'Nothing marked missing', warn: snap.missing > 0 },
+          ].map(t => (
+            <button key={t.label} type="button" onClick={() => go('assets', t.label === 'Total assets' ? null : { query: t.label === 'In use' ? '' : t.label === 'Missing' ? 'Missing' : 'Under Maintenance' })}
+              style={{ textAlign: 'left', font: 'inherit', color: 'inherit', padding: 14, borderRadius: 10, border: 0, cursor: 'pointer', background: t.warn ? '#FBEBDD' : C.bg }}>
+              <p className="lbl" style={t.warn ? { color: C.warn } : null}>{t.label}</p>
+              <p className="big" style={t.warn ? { color: C.warn } : null}>{nf(t.v)}</p>
+              <p className="lbl" style={t.warn ? { color: C.warn } : null}>{t.note}</p>
+            </button>
+          ))}
+        </div>
+        <div>
+          <Stack parts={parts} />
+          <Legend parts={parts} />
+        </div>
+      </section>
+
+      <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <h2>What changed {P.period === 'today' ? 'today' : PERIODS[P.period].label.toLowerCase().replace('custom…', 'in this period')}</h2>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+          {change.map(c => {
+            const n = cnt(inP, c.t)
+            return (
+              <div key={c.t} className="card" style={{ padding: 16 }}>
+                <p className="lbl">{c.label}</p>
+                <p className="big" style={c.bad && n ? { color: C.warn } : null}>{nf(n)}</p>
+                <Delta now={n} prev={cnt(inPrev, c.t)} prevLabel={prevLabel} upIsBad={!!c.bad} />
+                <p className="lbl" style={{ marginTop: 8 }}>{c.note}</p>
+                {n > 0 && <button className="lnk no-print" style={{ marginTop: 10, fontSize: 14 }} onClick={() => goActivity(c.t)}>{c.link(n)}</button>}
+              </div>
+            )
+          })}
+        </div>
+      </section>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+        <section className="card" style={{ flex: '2 1 480px', padding: 20, minWidth: 0 }}>
+          <h2>Assets added per {byMonth ? 'month' : 'day'}</h2>
+          <p className="lbl" style={{ marginTop: 4 }}>Total {P.period === 'today' ? 'today' : 'in this period'}: {nf(addedEvents.length)}</p>
+          <Bars data={buckets} ariaLabel={`Assets added per ${byMonth ? 'month' : 'day'}: ${buckets.map(b => `${b.key} ${b.value}`).join(', ')}`}
+            labelOf={b => byMonth ? parse(`${b.key}-01`).toLocaleDateString('en-US', { month: 'short' }) : (len <= 7 ? fmtWd(b.key) : String(parse(b.key).getDate()))} />
+        </section>
+        <section className="card" style={{ flex: '1 1 300px', padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <h2>Warranty expiring soon</h2>
+          <p className="lbl">Next 30 days</p>
+          {expiring.length ? (
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              {expiring.slice(0, 6).map(a => (
+                <div key={a.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '10px 0', borderBottom: '1px solid #EFECE7', fontSize: 14 }}>
+                  <span><button className="lnk" onClick={() => openAsset(a.asset_code)}>{a.asset_code}</button> · {a.asset_name}</span>
+                  <strong style={{ whiteSpace: 'nowrap' }}>{fmt(a.warranty_expiry, { month: 'short', day: 'numeric' })}</strong>
+                </div>
+              ))}
+              {expiring.length > 6 && <p className="lbl" style={{ marginTop: 8 }}>and {expiring.length - 6} more</p>}
+            </div>
+          ) : (
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', gap: 8, padding: '24px 8px', border: '1px dashed #D6D2CA', borderRadius: 10 }}>
+              <p style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>No warranties expire in the next 30 days</p>
+              <p className="lbl">{noWarranty ? `${nf(noWarranty)} ${noWarranty === 1 ? 'asset has' : 'assets have'} no warranty date and can’t be tracked here.` : 'Assets without a warranty date can’t be tracked here.'}</p>
+              {noWarranty > 0 && <button className="lnk no-print" style={{ fontSize: 14 }} onClick={() => go('assets')}>Find assets missing a warranty date →</button>}
+            </div>
+          )}
+        </section>
+      </div>
+
+      <TableCard id="rpt-activity" title={show ? `${show} ${P.period === 'today' ? 'today' : 'in this period'}` : `All activity ${P.period === 'today' ? 'today' : 'in this period'}`} count={activity.length}
+        right={<label className="no-print" style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 14, color: C.muted }}>Show
+          <select className="sel" value={show} onChange={e => setShow(e.target.value)} aria-label="Show activity">
+            <option value="">All activity</option><option>Added</option><option>Moved</option><option>Maintenance</option><option>Count mismatch</option><option>Disposed</option>
+          </select></label>}
+        columns={[
+          { h: 'Date', cell: e => fmt(e.d) },
+          { h: 'Asset', cell: e => <><button className="lnk" onClick={() => openAsset(e.code)}>{e.code}</button> · {e.name}</> },
+          { h: 'Activity', cell: e => <Pill text={e.type} /> },
+          { h: 'Details', cell: e => e.details, style: { whiteSpace: 'normal', minWidth: 180 } },
+          { h: 'Location', cell: e => e.location || '—' },
+          { h: 'By', cell: e => e.by || '—' },
+        ]}
+        rows={activity} first={10} empty="Nothing was recorded in this period." />
+    </>
+  )
+}
+
+// ============================================================ TRANSFERS
+function Transfers({ ctx, exporter }) {
+  const { data, currentPropertyId, propName, openAsset, go } = ctx
+  const P = usePeriod('month')
+  const [f, setF] = useState({ from: '', to: '', status: '' })
+  const r = rangeOf(P.period, P.custom)
+  const prevLabel = PERIODS[P.period].prev
+  const scope = (t) => currentPropertyId === 'all' || t.from_property_id === currentPropertyId || t.to_property_id === currentPropertyId
+  const base = data.transfers.filter(scope).filter(t => (!f.from || t.from_location === f.from) && (!f.to || t.to_location === f.to))
+  const inP = base.filter(t => inRange(dayOf(t.sent_at), r.from, r.to))
+  const inPrev = base.filter(t => inRange(dayOf(t.sent_at), r.pFrom, r.pTo))
+  const received = inP.filter(t => t.status === 'Received')
+  const avgDays = received.length ? received.reduce((s, t) => s + (new Date(t.received_at) - new Date(t.sent_at)) / 86400000, 0) / received.length : null
+  const inTransitNow = base.filter(t => t.status === 'In Transit')
+  const oldest = inTransitNow.reduce((m, t) => (!m || t.sent_at < m ? t.sent_at : m), null)
+  const oldestDays = oldest ? Math.floor((Date.now() - new Date(oldest)) / 86400000) : 0
+  const qrBoth = received.filter(t => t.send_verified_method === 'qr' && t.receive_verified_method === 'qr').length
+  const statusOf = (t) => (t.status === 'In Transit' ? 'In transit' : t.status)
+  const counts = { Received: received.length, 'In transit': inP.filter(t => t.status === 'In Transit').length, Cancelled: inP.filter(t => t.status === 'Cancelled').length }
+  const parts = [
+    { label: 'Received', value: counts.Received, color: C.accent, text: '#fff' },
+    { label: 'In transit', value: counts['In transit'], color: C.amber },
+    { label: 'Cancelled', value: counts.Cancelled, color: C.grey },
+  ]
+  const sideOf = (t, which) => {
+    const prop = which === 'from' ? t.from_property_name : t.to_property_name
+    const loc = which === 'from' ? t.from_location : t.to_location
+    return t.from_property_id !== t.to_property_id ? `${prop}${loc ? ` · ${loc}` : ''}` : (loc || prop || '—')
+  }
+  const routes = Object.values(inP.reduce((m, t) => {
+    const k = `${sideOf(t, 'from')} → ${sideOf(t, 'to')}`
+    m[k] = m[k] || { route: k, n: 0, rec: 0, tr: 0, can: 0, qty: 0 }
+    m[k].n++; m[k].qty += Number(t.qty || 0)
+    if (t.status === 'Received') m[k].rec++; else if (t.status === 'In Transit') m[k].tr++; else if (t.status === 'Cancelled') m[k].can++
+    return m
+  }, {})).sort((a, b) => b.n - a.n || b.qty - a.qty)
+  const qrText = (t) => { const s = t.send_verified_method === 'qr', v = t.receive_verified_method === 'qr'; return s && v ? 'Both ends' : s ? 'Sent only' : v ? 'Received only' : '—' }
+  const list = inP.filter(t => !f.status || statusOf(t) === f.status).sort((a, b) => b.sent_at.localeCompare(a.sent_at))
+  const locs = [...new Set(data.transfers.flatMap(t => [t.from_location, t.to_location]).filter(Boolean))].sort()
+  const periodText = `Transfers · ${describeRange(P.period, r)}`
+  const filters = filterText([['Property', propName], ['From', f.from], ['To', f.to], ['Status', f.status]])
+  const rowsOut = list.map(t => ({ 'Transfer no.': t.transfer_code, Sent: new Date(t.sent_at).toLocaleString('en-US'), 'Asset ID': t.asset_code, Asset: t.asset_name, Qty: Number(t.qty), From: sideOf(t, 'from'), To: sideOf(t, 'to'), Status: statusOf(t), 'Sent by': t.sent_by_name || '', 'Received by': t.received_by_name || '', 'Received at': t.received_at ? new Date(t.received_at).toLocaleString('en-US') : '', 'QR checked': qrText(t), 'Cancel reason': t.cancel_reason || '' }))
+  exporter.current = {
+    excel: () => exportExcel(`Report_Transfers_${r.from}_${r.to}`, { report: 'Transfers', period: periodText, filters },
+      [['Transfers sent', inP.length], [`Sent (${prevLabel})`, inPrev.length], ['Received', received.length], ['Avg. days to arrive', avgDays == null ? '—' : Number(avgDays.toFixed(1))], ['Still in transit (now)', inTransitNow.length], ['Verified by QR at both ends', `${qrBoth} of ${received.length}`]],
+      [{ name: 'Transfers', rows: rowsOut }, { name: 'Routes', rows: routes.map(x => ({ Route: x.route, Transfers: x.n, Received: x.rec, 'In transit': x.tr, Cancelled: x.can, 'Items moved': x.qty })) }]),
+    csv: () => exportCsv(`Report_Transfers_${r.from}_${r.to}`, { report: 'Transfers', period: periodText, filters }, rowsOut),
+  }
+  return (
+    <>
+      <FilterBar onReset={() => { setF({ from: '', to: '', status: '' }); P.setPeriod('month') }}>
+        <PeriodPicker options={['today', 'week', 'month', 'custom']} {...P} />
+        {ctx.propSelect}
+        <Select label="From location" value={f.from} onChange={v => setF(s => ({ ...s, from: v }))} options={locs} all="Any location" />
+        <Select label="To location" value={f.to} onChange={v => setF(s => ({ ...s, to: v }))} options={locs} all="Any location" />
+        <Select label="Transfer status" value={f.status} onChange={v => setF(s => ({ ...s, status: v }))} options={['In transit', 'Received', 'Cancelled']} all="All statuses" />
+      </FilterBar>
+      <Showing what={periodText} extra={<> for {propName}. Compared with {prevLabel} ({describePrev(P.period, r)}).</>} />
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+        <Stat label="Transfers sent" value={nf(inP.length)}><Delta now={inP.length} prev={inPrev.length} prevLabel={prevLabel} /><p className="lbl" style={{ marginTop: 8 }}>Assets sent from one place to another.</p></Stat>
+        <Stat label="Received" value={nf(received.length)}><p className="delta">{avgDays == null ? 'None received yet' : `Avg. ${avgDays.toFixed(1)} days to arrive`}</p><p className="lbl" style={{ marginTop: 8 }}>Confirmed by the receiving side.</p></Stat>
+        <Stat label="Still in transit" value={nf(inTransitNow.length)} warn={inTransitNow.length > 0}>
+          <p className="delta">{inTransitNow.length ? `Oldest sent ${oldestDays === 0 ? 'today' : `${oldestDays} day${oldestDays === 1 ? '' : 's'} ago`}` : 'Nothing waiting'}</p>
+          {inTransitNow.length > 0 && <button className="lnk no-print" style={{ marginTop: 10, fontSize: 14 }} onClick={() => go('transfers')}>Follow up →</button>}
+        </Stat>
+        <Stat label="Verified by QR scan" value={received.length ? `${qrBoth} of ${received.length}` : '—'}><p className="delta">{received.length ? `${Math.round((qrBoth / received.length) * 100)}% of received transfers` : 'No received transfers'}</p><p className="lbl" style={{ marginTop: 8 }}>Scanned on send and on arrival.</p></Stat>
+      </div>
+
+      <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <h2>Where the {nf(inP.length)} {inP.length === 1 ? 'transfer is' : 'transfers are'} now</h2>
+        <Stack parts={parts} height={28} labels onPick={(p) => setF(s => ({ ...s, status: s.status === p.label ? '' : p.label }))} />
+        <p className="lbl">Blue = received, orange = in transit, grey = cancelled. Click a colour to filter the table below.</p>
+      </section>
+
+      <TableCard title="Busiest routes" columns={[
+        { h: 'Route', cell: x => x.route, style: { whiteSpace: 'normal' } }, { h: 'Transfers', cell: x => x.n }, { h: 'Received', cell: x => x.rec },
+        { h: 'In transit', cell: x => x.tr }, { h: 'Cancelled', cell: x => x.can }, { h: 'Items moved', cell: x => nf(x.qty) },
+      ]} rows={routes} first={6} empty="No transfers in this period." />
+
+      <TableCard title="Transfer details" count={list.length}
+        right={<button className="lnk no-print" style={{ fontSize: 14 }} onClick={() => setF(s => ({ ...s, status: s.status === 'In transit' ? '' : 'In transit' }))}>{f.status === 'In transit' ? 'Show all statuses' : 'Show in-transit only'}</button>}
+        columns={[
+          { h: 'Transfer no.', cell: t => t.transfer_code },
+          { h: 'Sent', cell: t => fmt(dayOf(t.sent_at)) },
+          { h: 'Asset', cell: t => <><button className="lnk" onClick={() => openAsset(t.asset_code)}>{t.asset_code}</button> · {t.asset_name}{Number(t.qty) > 1 ? ` ×${nf(t.qty)}` : ''}</> },
+          { h: 'From → To', cell: t => `${sideOf(t, 'from')} → ${sideOf(t, 'to')}`, style: { whiteSpace: 'normal', minWidth: 200 } },
+          { h: 'Status', cell: t => <Pill text={statusOf(t)} /> },
+          { h: 'Sent by', cell: t => t.sent_by_name || '—' },
+          { h: 'Received by', cell: t => t.received_by_name || '—' },
+          { h: 'QR checked', cell: qrText },
+        ]} rows={list} first={10} empty="No transfers match this period and filters." />
+    </>
+  )
+}
+
+// ============================================================ MAINTENANCE
+function Maintenance({ ctx, exporter }) {
+  const { data, lookups, currentPropertyId, propName, openAsset, go } = ctx
+  const P = usePeriod('month')
+  const [f, setF] = useState({ category: '', type: '', tech: '' })
+  const r = rangeOf(P.period, P.custom, { full: true })
+  const prevLabel = PERIODS[P.period].prev
+  const base = data.maint.filter(m => (currentPropertyId === 'all' || m.property_id === currentPropertyId)
+    && (!f.category || m.category === f.category) && (!f.tech || (m.technician || '') === f.tech)
+    && (!f.type || (f.type === 'repair' ? isRepair(m) : !isRepair(m))))
+  const live = base.filter(m => m.pms_status !== 'CANCELLED')
+  const open = (m) => !['COMPLETED', 'CANCELLED'].includes(m.pms_status)
+  const overdue = live.filter(m => open(m) && m.scheduled_date < r.today).sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date))
+  const due = live.filter(m => inRange(m.scheduled_date, r.from, r.to))
+  const done = due.filter(m => m.pms_status === 'COMPLETED')
+  const onTime = done.filter(m => m.completed_date && m.completed_date <= m.scheduled_date)
+  const duePrev = live.filter(m => inRange(m.scheduled_date, r.pFrom, r.pTo))
+  const donePrev = duePrev.filter(m => m.pms_status === 'COMPLETED')
+  const onTimePrev = donePrev.filter(m => m.completed_date && m.completed_date <= m.scheduled_date)
+  const rate = done.length ? Math.round((onTime.length / done.length) * 100) : null
+  const ratePrev = donePrev.length ? Math.round((onTimePrev.length / donePrev.length) * 100) : null
+  const completedIn = live.filter(m => m.pms_status === 'COMPLETED' && inRange(m.completed_date, r.from, r.to))
+  const cost = completedIn.reduce((s, m) => s + Number(m.maintenance_cost || 0), 0)
+  const parts = completedIn.reduce((s, m) => s + Number(m.parts_cost || 0), 0)
+  const upcoming = live.filter(m => open(m) && m.scheduled_date >= r.today && m.scheduled_date <= addDays(r.today, 14)).sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date))
+  const jobs = live.filter(m => inRange(m.scheduled_date, r.from, r.to) || inRange(m.completed_date, r.from, r.to))
+  const byCat = Object.entries(jobs.reduce((o, m) => { const k = m.category || 'Uncategorised'; o[k] = (o[k] || 0) + 1; return o }, {})).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value)
+  const techs = [...new Set(data.maint.map(m => m.technician).filter(Boolean))].sort()
+  const task = (m) => `${m.maintenance_type || 'Maintenance'}${m.problem ? ` · ${m.problem}` : ''}`
+  const periodText = `Maintenance · ${describeRange(P.period, r)}`
+  const filters = filterText([['Property', propName], ['Category', f.category], ['Type', f.type === 'repair' ? 'Repairs only' : f.type === 'pms' ? 'Scheduled (PMS) only' : ''], ['Assigned to', f.tech]])
+  const rowsOut = jobs.sort((a, b) => a.scheduled_date.localeCompare(b.scheduled_date)).map(m => ({ Scheduled: m.scheduled_date, Completed: m.completed_date || '', 'Asset ID': m.asset_code, Asset: m.asset_name, Category: m.category, Type: m.maintenance_type, Status: m.pms_status, 'Date broken': m.breakdown_date || '', Problem: m.problem || '', 'Work done': m.findings || '', 'Parts replaced': (m.parts_replaced || '').replace(/\n+/g, ', '), 'Parts cost': m.parts_cost == null ? '' : Number(m.parts_cost), Cost: m.maintenance_cost == null ? '' : Number(m.maintenance_cost), 'Person in charge': m.technician || '', 'Downtime (days)': m.downtime_days ?? '' }))
+  exporter.current = {
+    excel: () => exportExcel(`Report_Maintenance_${r.from}_${r.to}`, { report: 'Maintenance', period: periodText, filters },
+      [['Overdue (now)', overdue.length], ['Due in period', due.length], ['Done', done.length], ['Still to do', due.length - done.length], ['Completed on time', `${onTime.length} of ${done.length}`], ['Cost (completed in period)', cost], ['Of which parts', parts]],
+      [{ name: 'Jobs', rows: rowsOut }, { name: 'Overdue', rows: overdue.map(m => ({ 'Asset ID': m.asset_code, Asset: m.asset_name, Task: task(m), 'Was due': m.scheduled_date, 'Late by (days)': daysBetween(m.scheduled_date, r.today), Location: m.actual_location || m.registered_location || '', 'Assigned to': m.technician || '' })) }]),
+    csv: () => exportCsv(`Report_Maintenance_${r.from}_${r.to}`, { report: 'Maintenance', period: periodText, filters }, rowsOut),
+  }
+  return (
+    <>
+      <FilterBar onReset={() => { setF({ category: '', type: '', tech: '' }); P.setPeriod('month') }}>
+        <PeriodPicker options={['today', 'week', 'month', 'custom']} {...P} />
+        {ctx.propSelect}
+        <Select label="Category" value={f.category} onChange={v => setF(s => ({ ...s, category: v }))} options={(lookups?.categories || []).map(c => c.name)} all="All categories" />
+        <Select label="Type" value={f.type} onChange={v => setF(s => ({ ...s, type: v }))} options={[{ value: 'pms', label: 'Scheduled (PMS) only' }, { value: 'repair', label: 'Repairs only' }]} all="Scheduled and repairs" />
+        <Select label="Assigned to" value={f.tech} onChange={v => setF(s => ({ ...s, tech: v }))} options={techs} all="Anyone" />
+      </FilterBar>
+      <Showing what={periodText} extra={<> for {propName}. Compared with {prevLabel} ({describePrev(P.period, r)}).</>} />
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+        <Stat label="Overdue" value={nf(overdue.length)} warn={overdue.length > 0}>
+          <p className="delta">{overdue.length ? 'Past their due date, not done' : 'Nothing overdue'}</p>
+          {overdue.length > 0 && <button className="lnk no-print" style={{ marginTop: 10, fontSize: 14 }} onClick={() => document.getElementById('rpt-overdue')?.scrollIntoView({ behavior: 'smooth' })}>Do these first →</button>}
+        </Stat>
+        <Stat label={`Due ${P.period === 'today' ? 'today' : 'in this period'}`} value={nf(due.length)}>
+          <p className="delta">{nf(done.length)} done · {nf(due.length - done.length)} still to do</p>
+          <div style={{ marginTop: 10, height: 8, borderRadius: 4, background: C.track, overflow: 'hidden' }}><div style={{ width: `${due.length ? (done.length / due.length) * 100 : 0}%`, height: '100%', background: C.accent }} /></div>
+        </Stat>
+        <Stat label="Completed on time" value={done.length ? `${onTime.length} of ${done.length}` : '—'}>
+          <p className="delta" style={{ color: rate != null && ratePrev != null && rate > ratePrev ? C.accent : C.muted }}>{rate == null ? 'Nothing completed yet' : `${rate}%${ratePrev == null ? '' : rate === ratePrev ? ` · same as ${prevLabel}` : ` · ${rate > ratePrev ? '▲' : '▼'} from ${ratePrev}% ${prevLabel}`}`}</p>
+          <p className="lbl" style={{ marginTop: 8 }}>Done on or before the due date.</p>
+        </Stat>
+        <Stat label="Cost so far" value={peso(cost)}><p className="delta">{parts ? `Parts ${peso(parts)} of that` : 'Parts and outside service'}</p><p className="lbl" style={{ marginTop: 8 }}>Completed jobs in this period. Staff time not included.</p></Stat>
+      </div>
+
+      <TableCard id="rpt-overdue" title="Overdue — do these first" count={overdue.length}
+        columns={[
+          { h: 'Asset', cell: m => <><button className="lnk" onClick={() => openAsset(m.asset_code)}>{m.asset_code}</button> · {m.asset_name}</> },
+          { h: 'Task', cell: task, style: { whiteSpace: 'normal', minWidth: 160 } },
+          { h: 'Was due', cell: m => fmt(m.scheduled_date) },
+          { h: 'Late by', cell: m => { const d = daysBetween(m.scheduled_date, r.today); return `${d} day${d === 1 ? '' : 's'}` }, style: { color: C.warn, fontWeight: 600 } },
+          { h: 'Location', cell: m => m.actual_location || m.registered_location || '—' },
+          { h: 'Assigned to', cell: m => m.technician || '—' },
+          { h: '', cell: () => <button className="lnk no-print" onClick={() => go('maintenance', { status: 'OVERDUE' })}>Mark done →</button> },
+        ]} rows={overdue} first={8} empty="Nothing is overdue." footNote="Overdue items stay at the top until marked done in Maintenance (PMS)." />
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+        <section className="card" style={{ flex: '1 1 420px', padding: 20, display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+          <h2>Coming up in the next 14 days</h2>
+          {upcoming.length ? (
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              {upcoming.slice(0, 8).map(m => (
+                <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, padding: '10px 0', borderBottom: '1px solid #EFECE7', fontSize: 14 }}>
+                  <span><strong>{fmt(m.scheduled_date, { month: 'short', day: 'numeric' })}</strong> · {m.maintenance_type || 'Maintenance'}, {m.asset_name}</span>
+                  <span style={{ color: C.muted, whiteSpace: 'nowrap' }}>{m.technician || 'Unassigned'}</span>
+                </div>
+              ))}
+            </div>
+          ) : <p className="lbl">Nothing scheduled in the next 14 days.</p>}
+          <button className="lnk no-print" style={{ fontSize: 14 }} onClick={() => go('maintenance')}>See full schedule →</button>
+        </section>
+        <section className="card" style={{ flex: '1 1 420px', padding: 20, display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
+          <h2>Maintenance jobs by category</h2>
+          <p className="lbl">{P.period === 'today' ? 'Today' : 'This period'}, all jobs ({nf(jobs.length)})</p>
+          <HBars rows={byCat} />
+        </section>
+      </div>
+    </>
+  )
+}
+
+// ============================================================ DISPOSALS
+function Disposals({ ctx, exporter }) {
+  const { data, lookups, currentPropertyId, propName, openAsset } = ctx
+  const P = usePeriod('year', 90)
+  const [f, setF] = useState({ category: '', reason: '' })
+  const r = rangeOf(P.period, P.custom)
+  const prevLabel = P.period === 'year' ? String(parse(r.pFrom).getFullYear()) : PERIODS[P.period].prev
+  const catOf = useMemo(() => Object.fromEntries(data.assets.map(a => [a.id, a.category])), [data.assets])
+  const base = data.disposals.filter(x => (currentPropertyId === 'all' || x.property_id === currentPropertyId) && (!f.category || catOf[x.asset_id] === f.category) && (!f.reason || x.disposal_reason === f.reason))
+  const inP = base.filter(x => inRange(x.disposal_date, r.from, r.to))
+  const inPrev = base.filter(x => inRange(x.disposal_date, r.pFrom, r.pTo))
+  const qty = (l) => l.reduce((s, x) => s + Number(x.qty || 0), 0)
+  const amount = (l) => l.reduce((s, x) => s + Number(x.amount || 0), 0)
+  const reasons = Object.entries(inP.reduce((o, x) => { const k = x.disposal_reason || 'Not given'; o[k] = (o[k] || 0) + Number(x.qty || 0); return o }, {}))
+    .map(([label, value]) => ({ label, value, color: /lost|stolen/i.test(label) ? C.warn : C.accent })).sort((a, b) => b.value - a.value)
+  const lost = inP.filter(x => /lost|stolen/i.test(x.disposal_reason || ''))
+  const len = daysBetween(r.from, r.to) + 1
+  const byMonth = len > 62
+  const buckets = []
+  if (byMonth) {
+    for (let d = parse(r.from); isoOf(d) <= r.to; d.setMonth(d.getMonth() + 1, 1)) { const k = isoOf(d).slice(0, 7); buckets.push({ key: k, value: qty(inP.filter(x => x.disposal_date.slice(0, 7) === k)) }) }
+  } else {
+    for (let d = r.from; d <= r.to; d = addDays(d, 1)) buckets.push({ key: d, value: qty(inP.filter(x => x.disposal_date === d)) })
+  }
+  const thisMonth = r.today.slice(0, 7)
+  const periodText = `Disposals · ${describeRange(P.period, r)}`
+  const filters = filterText([['Property', propName], ['Category', f.category], ['Reason', f.reason]])
+  const list = [...inP].sort((a, b) => b.disposal_date.localeCompare(a.disposal_date) || b.id - a.id)
+  const rowsOut = list.map(x => ({ Date: x.disposal_date, 'Asset ID': x.asset_code, Asset: x.asset_name, Property: x.property_name, Category: catOf[x.asset_id] || '', Reason: x.disposal_reason || '', Qty: Number(x.qty), 'Unit cost': Number(x.unit_cost || 0), Cost: Number(x.amount || 0), Remarks: x.remarks || '', 'Logged by': x.logged_by_name || '' }))
+  exporter.current = {
+    excel: () => exportExcel(`Report_Disposals_${r.from}_${r.to}`, { report: 'Disposals', period: periodText, filters },
+      [['Pieces disposed', qty(inP)], [`Pieces disposed (${prevLabel})`, qty(inPrev)], ['Disposal entries', inP.length], ['Original cost written off', amount(inP)], ['Lost or stolen (pieces)', qty(lost)]],
+      [{ name: 'Disposal log', rows: rowsOut }, { name: 'Reasons', rows: reasons.map(x => ({ Reason: x.label, Pieces: x.value })) }]),
+    csv: () => exportCsv(`Report_Disposals_${r.from}_${r.to}`, { report: 'Disposals', period: periodText, filters }, rowsOut),
+  }
+  return (
+    <>
+      <FilterBar onReset={() => { setF({ category: '', reason: '' }); P.setPeriod('year') }}>
+        <PeriodPicker options={['month', 'quarter', 'year', 'custom']} {...P} />
+        {ctx.propSelect}
+        <Select label="Category" value={f.category} onChange={v => setF(s => ({ ...s, category: v }))} options={(lookups?.categories || []).map(c => c.name)} all="All categories" />
+        <Select label="Reason" value={f.reason} onChange={v => setF(s => ({ ...s, reason: v }))} options={(lookups?.disposal_reasons || []).map(c => c.name)} all="All reasons" />
+      </FilterBar>
+      <Showing what={periodText} extra={<> for {propName}. Longer periods suit disposals because they happen rarely.</>} />
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+        <Stat label="Assets disposed" value={nf(qty(inP))}><Delta now={qty(inP)} prev={qty(inPrev)} prevLabel={prevLabel} unit=" pcs" /><p className="lbl" style={{ marginTop: 8 }}>Pieces removed from use, in {nf(inP.length)} {inP.length === 1 ? 'entry' : 'entries'}.</p></Stat>
+        <Stat label="Original cost written off" value={peso(amount(inP))}><p className="delta">Purchase cost of the disposed pieces</p><p className="lbl" style={{ marginTop: 8 }}>For accounting / finance.</p></Stat>
+        <Stat label="Most common reason" value={reasons[0] ? reasons[0].label : '—'}><p className="delta">{reasons[0] ? `${nf(reasons[0].value)} of ${nf(qty(inP))} pieces` : 'No disposals'}</p></Stat>
+        <Stat label="Lost or stolen" value={nf(qty(lost))} warn={qty(lost) > 0}><p className="delta">{qty(lost) ? 'Check the physical count that found them missing' : 'None this period'}</p></Stat>
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+        <section className="card" style={{ flex: '2 1 520px', padding: 20, minWidth: 0 }}>
+          <h2>Disposals per {byMonth ? 'month' : 'day'}</h2>
+          <p className="lbl" style={{ marginTop: 4 }}>Pieces disposed{byMonth && r.to === r.today ? ` · ${parse(r.today).toLocaleDateString('en-US', { month: 'long' })} is month to date` : ''}</p>
+          <Bars data={buckets} height={150} dim={b => byMonth && b.key === thisMonth && r.to === r.today}
+            ariaLabel={`Disposals per ${byMonth ? 'month' : 'day'}: ${buckets.map(b => `${b.key} ${b.value}`).join(', ')}`}
+            labelOf={b => byMonth ? parse(`${b.key}-01`).toLocaleDateString('en-US', { month: 'short' }) : String(parse(b.key).getDate())} />
+        </section>
+        <section className="card" style={{ flex: '1 1 320px', padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <h2>Why assets were disposed</h2>
+          <HBars rows={reasons} total={qty(inP)} />
+        </section>
+      </div>
+
+      <TableCard title="Disposal log" count={list.length} columns={[
+        { h: 'Date', cell: x => fmt(x.disposal_date) },
+        { h: 'Asset', cell: x => <><button className="lnk" onClick={() => openAsset(x.asset_code)}>{x.asset_code}</button> · {x.asset_name}</> },
+        { h: 'Reason', cell: x => x.disposal_reason || '—' },
+        { h: 'Qty', cell: x => nf(x.qty) },
+        { h: 'Cost', cell: x => peso(x.amount) },
+        { h: 'Remarks', cell: x => x.remarks || '—', style: { whiteSpace: 'normal', minWidth: 160 } },
+        { h: 'Logged by', cell: x => x.logged_by_name || '—' },
+      ]} rows={list} first={10} empty="No disposals in this period." />
+    </>
+  )
+}
+
+// ============================================================ PHYSICAL COUNT
+function Count({ ctx, exporter }) {
+  const { data, currentPropertyId, propName, openAsset, go } = ctx
+  const P = usePeriod('month')
+  const [f, setF] = useState({ location: '', result: '' })
+  const r = rangeOf(P.period, P.custom)
+  const scope = (x) => currentPropertyId === 'all' || x.property_id === currentPropertyId
+  const expected = data.assets.filter(a => scope(a) && !GONE.includes(a.status) && Number(a.remaining_qty ?? a.registered_qty ?? 1) > 0 && (!f.location || placeOf(a) === f.location))
+  const expIds = new Set(expected.map(a => a.id))
+  // latest count of each asset in the period
+  const latest = {}
+  data.counts.filter(c => expIds.has(c.asset_id) && inRange(c.inventory_date, r.from, r.to))
+    .forEach(c => { const p = latest[c.asset_id]; if (!p || c.inventory_date > p.inventory_date || (c.inventory_date === p.inventory_date && c.id > p.id)) latest[c.asset_id] = c })
+  const resultOf = (c) => {
+    const sys = c.previous_location || c.registered_location
+    if (c.actual_qty != null && c.registered_qty != null && Number(c.actual_qty) !== Number(c.registered_qty)) return 'Quantity different'
+    if (c.actual_location && sys && c.actual_location !== sys) return 'Wrong location'
+    if (POOR.includes(c.condition)) return 'Poor condition'
+    return 'Matched'
+  }
+  const checked = Object.values(latest).map(c => ({ ...c, result: resultOf(c) }))
+  const n = (t) => checked.filter(c => c.result === t).length
+  const notYet = expected.length - checked.length
+  const parts = [
+    { label: 'Matched', value: n('Matched'), color: C.accent },
+    { label: 'Wrong location', value: n('Wrong location'), color: C.amber },
+    { label: 'Poor condition', value: n('Poor condition'), color: C.rust },
+    { label: 'Quantity different', value: n('Quantity different'), color: C.warn },
+    { label: 'Not yet counted', value: notYet, color: C.track },
+  ]
+  const review = checked.filter(c => c.result !== 'Matched')
+  const shownReview = review.filter(c => f.result !== 'matched').sort((a, b) => b.inventory_date.localeCompare(a.inventory_date))
+  const matchedList = checked.filter(c => c.result === 'Matched')
+  const tableRows = f.result === 'matched' ? matchedList : shownReview
+  const byLoc = Object.values(expected.reduce((o, a) => {
+    const k = placeOf(a) || 'No location'
+    o[k] = o[k] || { loc: k, exp: 0, chk: 0, rev: 0 }
+    o[k].exp++
+    const c = latest[a.id]
+    if (c) { o[k].chk++; if (resultOf(c) !== 'Matched') o[k].rev++ }
+    return o
+  }, {})).sort((a, b) => b.exp - a.exp)
+  const pctDone = expected.length ? Math.round((checked.length / expected.length) * 100) : 0
+  const locs = [...new Set(data.assets.filter(scope).map(placeOf).filter(Boolean))].sort()
+  const sysSays = (c) => (c.result === 'Quantity different' ? `${nf(c.registered_qty)} pcs` : c.result === 'Poor condition' ? 'Recorded condition' : (c.previous_location || c.registered_location || '—'))
+  const found = (c) => (c.result === 'Quantity different' ? (Number(c.actual_qty) === 0 ? 'Not found' : `${nf(c.actual_qty)} pcs`) : c.result === 'Poor condition' ? c.condition : (c.actual_location || '—'))
+  const periodText = `Physical count · ${describeRange(P.period, r)}`
+  const filters = filterText([['Property', propName], ['Location', f.location], ['Result', f.result === 'matched' ? 'Matched' : f.result === 'review' ? 'Needs review' : '']])
+  const rowsOut = checked.map(c => ({ Date: c.inventory_date, 'Asset ID': c.asset_code, Asset: c.asset_name, Result: c.result, 'System says': sysSays(c), 'Count found': found(c), 'Registered qty': Number(c.registered_qty), 'Counted qty': c.actual_qty == null ? '' : Number(c.actual_qty), Condition: c.condition || '', 'Counted by': c.verified_by || '', Remarks: c.remarks || '' }))
+  exporter.current = {
+    excel: () => exportExcel(`Report_PhysicalCount_${r.from}_${r.to}`, { report: 'Physical count', period: periodText, filters },
+      [['Assets expected', expected.length], ['Checked', checked.length], ['Progress', `${pctDone}%`], ...parts.map(p => [p.label, p.value])],
+      [{ name: 'Counted', rows: rowsOut }, { name: 'By location', rows: byLoc.map(l => ({ Location: l.loc, Expected: l.exp, Checked: l.chk, 'Needs review': l.rev, Status: l.chk === 0 ? 'Not started' : l.chk >= l.exp ? 'Done' : 'In progress' })) },
+        { name: 'Not yet counted', rows: expected.filter(a => !latest[a.id]).map(a => ({ 'Asset ID': a.asset_code, Asset: a.asset_name, Location: placeOf(a) })) }]),
+    csv: () => exportCsv(`Report_PhysicalCount_${r.from}_${r.to}`, { report: 'Physical count', period: periodText, filters }, rowsOut),
+  }
+  const step = (c) => c.result === 'Wrong location' ? <button className="lnk" onClick={() => openAsset(c.asset_code)}>Update location</button>
+    : c.result === 'Poor condition' ? <button className="lnk" onClick={() => go('maintenance')}>Send to maintenance</button>
+      : c.result === 'Quantity different' ? <button className="lnk" onClick={() => go('physical')}>Recount</button> : '—'
+  return (
+    <>
+      <FilterBar onReset={() => { setF({ location: '', result: '' }); P.setPeriod('month') }}>
+        <PeriodPicker options={['week', 'month', 'quarter', 'custom']} {...P} />
+        {ctx.propSelect}
+        <Select label="Location" value={f.location} onChange={v => setF(s => ({ ...s, location: v }))} options={locs} all="All locations" />
+        <Select label="Result" value={f.result} onChange={v => setF(s => ({ ...s, result: v }))} options={[{ value: 'review', label: 'Needs review' }, { value: 'matched', label: 'Matched' }]} all="All results" />
+      </FilterBar>
+      <Showing what={periodText} extra={<> for {propName}. Each asset’s latest count in the period is used.</>} />
+
+      <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, alignItems: 'baseline' }}>
+          <h2>Progress: {nf(checked.length)} of {nf(expected.length)} assets checked ({pctDone}%)</h2>
+          <span className="lbl">{nf(notYet)} not yet counted</span>
+        </div>
+        <Stack parts={parts} height={18} />
+        <Legend parts={parts} />
+      </section>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+        <Stat label="Matched" value={nf(n('Matched'))}><p className="lbl" style={{ marginTop: 8 }}>Found where the system says, in the right quantity and condition.</p></Stat>
+        <Stat label="Wrong location" value={nf(n('Wrong location'))}><p className="lbl" style={{ marginTop: 8 }}>Found, but somewhere else. Update the location or move it back.</p></Stat>
+        <Stat label="Poor condition" value={nf(n('Poor condition'))}><p className="lbl" style={{ marginTop: 8 }}>Counted as damaged, poor or for repair.</p></Stat>
+        <Stat label="Quantity different" value={nf(n('Quantity different'))} warn={n('Quantity different') > 0}><p className="lbl" style={{ marginTop: 8 }}>Fewer or more pieces than the system record. Search before marking missing.</p></Stat>
+      </div>
+
+      <TableCard title={f.result === 'matched' ? 'Matched' : 'Needs review'} count={tableRows.length} columns={[
+        { h: 'Asset', cell: c => <><button className="lnk" onClick={() => openAsset(c.asset_code)}>{c.asset_code}</button> · {c.asset_name}</> },
+        { h: 'Result', cell: c => <Pill text={c.result} /> },
+        { h: 'System says', cell: sysSays },
+        { h: 'Count found', cell: found },
+        { h: 'Counted', cell: c => fmt(c.inventory_date) },
+        { h: 'Counted by', cell: c => c.verified_by || '—' },
+        { h: 'Next step', cell: step },
+      ]} rows={tableRows} first={10} empty={f.result === 'matched' ? 'No matched counts in this period.' : 'Nothing needs review.'} />
+
+      <TableCard title="Progress by location" columns={[
+        { h: 'Location', cell: l => l.loc },
+        { h: 'Expected', cell: l => nf(l.exp) },
+        { h: 'Checked', cell: l => nf(l.chk) },
+        { h: 'Progress', thStyle: { width: '36%' }, cell: l => <div style={{ height: 8, borderRadius: 4, background: C.track }}><div style={{ width: `${(l.chk / l.exp) * 100}%`, height: '100%', borderRadius: 4, background: C.accent }} /></div> },
+        { h: 'Needs review', cell: l => (l.chk ? nf(l.rev) : '—') },
+        { h: 'Status', cell: l => (l.chk === 0 ? <span style={{ color: C.muted }}>Not started</span> : l.chk >= l.exp ? 'Done' : 'In progress') },
+      ]} rows={byLoc} first={12} empty="No assets to count for these filters." />
+    </>
   )
 }

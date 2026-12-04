@@ -191,3 +191,32 @@ main .overflow-x-auto > table > thead.bg-theme-active th {
 @media print {
   main .overflow-x-auto:has(> table > thead.bg-theme-active) { max-height: none !important; overflow: visible !important; }
 }
+
+/* ---------- Reports (redesign) ---------- */
+.rpt { font-family: Inter, system-ui, sans-serif; color: #1C1B19; }
+.rpt a, .rpt .lnk { color: #1F5F8B; cursor: pointer; background: none; border: 0; padding: 0; font: inherit; text-align: left; }
+.rpt a:hover, .rpt .lnk:hover { color: #16476A; text-decoration: underline; }
+.rpt .card { background: #FFFFFF; border: 1px solid #E4E1DB; border-radius: 12px; }
+.rpt .card.warn { background: #FBEBDD; border-color: #F1D3B8; }
+.rpt .lbl { font-size: 13px; color: #5F5B54; margin: 0; }
+.rpt .warn .lbl, .rpt .warn .big, .rpt .warn .delta, .rpt .warn .lnk { color: #8A3F06; }
+.rpt .big { font-family: 'Space Grotesk', Inter, sans-serif; font-size: 30px; font-weight: 600; margin: 4px 0 0; line-height: 1.15; color: #1C1B19; }
+.rpt .delta { margin: 6px 0 0; font-size: 13px; font-weight: 600; color: #5F5B54; }
+.rpt .sel { font: inherit; font-size: 14px; padding: 8px 12px; border: 1px solid #D6D2CA; border-radius: 8px; background: #FFFFFF; color: #1C1B19; min-height: 40px; }
+.rpt h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.rpt table { width: 100%; border-collapse: collapse; }
+.rpt th { text-align: left; font-size: 12px; font-weight: 600; color: #5F5B54; padding: 10px 12px; border-bottom: 1px solid #E4E1DB; white-space: nowrap; }
+.rpt td { font-size: 14px; padding: 12px; border-bottom: 1px solid #EFECE7; color: #1C1B19; white-space: nowrap; }
+.rpt .pill { display: inline-block; padding: 3px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+.rpt .seg { display: flex; border: 1px solid #D6D2CA; border-radius: 8px; overflow: hidden; }
+.rpt .seg button { font: inherit; font-size: 14px; padding: 10px 14px; border: 0; background: #FFFFFF; color: #1C1B19; cursor: pointer; }
+.rpt .seg button + button { border-left: 1px solid #E4E1DB; }
+.rpt .seg button[aria-pressed="true"] { background: #1C1B19; color: #FFFFFF; font-weight: 600; }
+.rpt .tab { padding: 12px 16px; font-size: 15px; color: #5F5B54; background: none; border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
+.rpt .tab[aria-selected="true"] { color: #1C1B19; font-weight: 600; border-bottom-color: #1F5F8B; }
+.rpt .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+@media print {
+  .rpt .no-print { display: none !important; }
+  .rpt .card { break-inside: avoid; }
+  .rpt td, .rpt th { padding: 6px 8px; font-size: 11px; }
+}

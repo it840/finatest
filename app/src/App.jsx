@@ -61,7 +61,7 @@ export default function App() {
       {page === 'purchase' && <PurchaseLog profile={profile} />}
       {page === 'disposal' && <DisposalLog profile={profile} />}
       {page === 'maintenance' && <MaintenanceLog profile={profile} />}
-      {page === 'reports' && <Reports />}
+      {page === 'reports' && <Reports setPage={setPage} />}
       {page === 'log' && (profile?.role === 'admin' || profile?.role === 'manager') && <LogHistory />}
       {page === 'settings' && <Settings profile={profile} onProfileChange={refreshProfile} />}
     </Layout>
