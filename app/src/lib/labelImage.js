@@ -135,64 +135,53 @@ export async function renderLabelCanvas(asset, { logo = null, size, content = 'f
     return { lines: [t], size: sz, bold, lh: sz * 1.15 }
   }
 
-  const build = (sc, withNote) => {
+  // lines that fit the column at size sz (wrapping to at most maxLines); shrinks a little before cutting with …
+  const fitLines = (text, base, bold, maxLines, minF = 0.7) => {
+    let sz = base, lines
+    for (;;) {
+      ctx.font = font(bold, sz); lines = wrap(ctx, text, L.maxW * k, maxLines)
+      if (sz <= base * minF || !lines.some(l => l.endsWith('…'))) break
+      sz *= 0.95
+    }
+    return { lines, size: sz, bold, lh: sz * 1.12 }
+  }
+  const build = (sc, withNote, logoF = 1) => {
     const items = []
-    const prop = oneLine(`Property of ${asset.property_name || 'Asset Registry System'}`, L.prop.size * sc, L.prop.bold)
-    items.push({ ...prop, y: L.prop.y })
+    items.push({ ...oneLine('Property of', L.of.size * sc, L.of.bold), gap: 0 })
+    items.push({ ...fitLines(asset.property_name || 'Asset Registry System', L.prop.size * sc, L.prop.bold, 2), gap: 0.1 })
     if (logoImg) {
-      const box = L.logo.size * Math.min(1, sc)
+      const box = L.logo.size * logoF
       const r = Math.min(L.logo.maxW / logoImg.naturalWidth, box / logoImg.naturalHeight)
-      items.push({ img: logoImg, w: logoImg.naturalWidth * r, h: logoImg.naturalHeight * r, y: L.logo.y, lh: logoImg.naturalHeight * r })
+      items.push({ img: logoImg, w: logoImg.naturalWidth * r, h: logoImg.naturalHeight * r, gap: 1 })
     } else {
       // no logo: the Asset ID in large letters where the logo would be
       const fam = 'Oswald, "Arial Narrow", Impact, sans-serif'
-      let sz = L.logo.size * 0.5 * sc
+      let sz = L.logo.size * 0.55 * sc * logoF
       while (width(asset.asset_code || '', true, sz, fam) > L.maxW && sz > 1) sz *= 0.95
-      items.push({ lines: [asset.asset_code || ''], size: sz, bold: true, fam, lh: sz * 1.1, y: L.logo.y })
+      items.push({ lines: [asset.asset_code || ''], size: sz, bold: true, fam, lh: sz * 1.1, gap: 1 })
     }
-    if (asset.asset_number) items.push({ ...oneLine(`Asset No. ${asset.asset_number}`, L.num.size * sc, L.num.bold), y: L.num.y })
-    // name: one line if it fits at 75% or more, otherwise two lines
-    const nb = L.name.size * sc
-    let name = oneLine(asset.asset_name || '', nb, L.name.bold, 0.75)
-    if (name.lines[0].endsWith('…')) {
-      let sz = nb * 0.85, lines
-      for (;;) {
-        ctx.font = font(L.name.bold, sz); lines = wrap(ctx, asset.asset_name || '', L.maxW * k, 2)
-        if (sz <= nb * 0.55 || !lines.some(l => l.endsWith('…'))) break
-        sz *= 0.95
-      }
-      name = { lines, size: sz, bold: L.name.bold, lh: sz * 1.15 }
-    }
-    const nameTop = L.name.y - name.lh / 2
-    items.push({ ...name, y: nameTop + (name.lines.length * name.lh) / 2 })
-    if (withNote) {
-      const note = oneLine('Scan to look up. Do not remove.', L.note.size * sc, L.note.bold)
-      const nameBottom = nameTop + name.lines.length * name.lh
-      items.push({ ...note, y: Math.max(L.note.y, nameBottom + 0.3 + note.lh / 2) })
-    }
+    if (asset.asset_number) items.push({ ...oneLine(`Asset No. ${asset.asset_number}`, L.num.size * sc, L.num.bold, 0.7), gap: 1 })
+    items.push({ ...fitLines(asset.asset_name || '', L.name.size * sc, L.name.bold, 2, 0.6), gap: 0.5 })
+    if (withNote) items.push({ ...oneLine('Scan to look up. Do not remove.', L.note.size * sc, L.note.bold), gap: 1 })
     return items
   }
-  const span = (it) => {
-    const hgt = it.img ? it.h : it.lines.length * it.lh
-    return [it.y - hgt / 2, it.y + hgt / 2]
-  }
-  const fits = (items) => {
-    for (let i = 0; i < items.length; i++) {
-      const [t, b] = span(items[i])
-      if (t < 0.4 || b > h - 0.4) return false
-      if (i > 0 && t < span(items[i - 1])[1] + 0.15) return false
-    }
-    return true
-  }
-  // the chosen text size if everything fits; otherwise drop the note, then reduce the text a little at a time
+  const hOf = (it) => (it.img ? it.h : it.lines.length * it.lh)
+  const need = (items) => items.reduce((s, it, i) => s + hOf(it) + (i ? it.gap : 0), 0)
+  const room = L.bottom - L.top
+  // the chosen text size if it fits; otherwise make the logo a little smaller, drop the note, then reduce the text
   let items = null, reduced = false
   for (let sc = textScale; sc >= 0.5 && !items; sc = Math.round((sc - 0.05) * 100) / 100) {
-    for (const withNote of [true, false]) {
-      const it = build(sc, withNote)
-      if (fits(it)) { items = it; reduced = sc < textScale || !withNote; break }
+    for (const [withNote, logoF] of [[true, 1], [true, 0.8], [false, 1], [false, 0.75]]) {
+      const it = build(sc, withNote, logoF)
+      if (need(it) <= room) { items = it; reduced = sc < textScale || !withNote; break }
     }
   }
-  if (!items) { items = build(0.5, false); reduced = true }
+  if (!items) { items = build(0.5, false, 0.7); reduced = true }
+  // spread the spare height evenly between the blocks (like the reference label), centred top to bottom
+  const spare = Math.max(0, room - need(items))
+  const extra = items.length > 1 ? Math.min(spare / (items.length - 1), 2.2 * L.sf) : 0
+  let yTop = L.top + (spare - extra * (items.length - 1)) / 2
+  items.forEach((it, i) => { if (i) yTop += it.gap + extra; it.y = yTop + hOf(it) / 2; yTop += hOf(it) })
 
   // draw, centred on the text column
   ctx.fillStyle = '#000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
@@ -205,13 +194,14 @@ export async function renderLabelCanvas(asset, { logo = null, size, content = 'f
     }
     ctx.font = font(it.bold, it.size, it.fam)
     let y = it.y - (it.lines.length * it.lh) / 2 + it.lh / 2
-    for (const line of it.lines) { ctx.fillText(line, L.cx * k, y * k); y += it.lh }
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 0.45; ctx.lineJoin = 'round'   // thickens strokes slightly so small text doesn't break up
+    for (const line of it.lines) { ctx.fillText(line, L.cx * k, y * k); ctx.strokeText(line, L.cx * k, y * k); y += it.lh }
   }
 
   if (mono) {
     const d = ctx.getImageData(0, 0, c.width, c.height), px = d.data
     for (let i = 0; i < px.length; i += 4) {
-      const v = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) < 150 ? 0 : 255
+      const v = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) < 190 ? 0 : 255
       px[i] = px[i + 1] = px[i + 2] = v; px[i + 3] = 255
     }
     ctx.putImageData(d, 0, 0)

@@ -79,30 +79,32 @@ export const LABEL_SIZES = [
 export const LABEL_TEMPLATE = {
   w: 70, h: 40,
   qr: { x: 6.4, y: 3.7, size: 30.7 },
-  cx: 55.9,                                            // centre line of the text column
-  prop: { y: 4.7, pt: 6, bold: true },                 // "Property of …"
-  logo: { y: 14.1, size: 14.6 },                       // logo, centred on cx
-  num: { y: 24.1, pt: 6, bold: true },                 // "Asset No. …"
-  name: { y: 27.5, pt: 9, bold: false },               // asset name
-  note: { y: 31.9, pt: 5, bold: true },                // "Scan to look up. Do not remove."
+  // text column (right of the QR): lines are stacked top to bottom and centred, in these sizes (points).
+  // Sizes are large and bold so they print clearly on a 203 dpi thermal printer (thin, small text breaks up).
+  of: { pt: 6.5, bold: true },                         // "Property of"
+  prop: { pt: 8.5, bold: true },                       // property name (up to 2 lines)
+  logo: { size: 10.5 },                                // logo height (mm)
+  num: { pt: 8.5, bold: true },                        // "Asset No. …"
+  name: { pt: 11, bold: true },                        // asset name (up to 2 lines)
+  note: { pt: 6.5, bold: true },                       // "Scan to look up. Do not remove."
 }
 const PT = 25.4 / 72                                   // 1 point in mm
 
-// Every part of the label in mm for a given label size (y values are centres)
+// Every part of the label in mm for a given label size
 export function labelLayout(w, h) {
   const T = LABEL_TEMPLATE
   const sx = w / T.w, sy = h / T.h, sf = Math.min(sx, sy)
-  const qr = T.qr.size * sf
+  const qr = Math.min(T.qr.size * sf, h - 2)
   const qx = T.qr.x * sx
-  const qy = Math.min(T.qr.y * sy, h - qr - 1)
-  const cx = T.cx * sx
-  const left = qx + qr + 1.2 * sf, right = w - 1.2 * sf
-  const maxW = 2 * Math.max(4, Math.min(cx - left, right - cx))      // widest a text line may be
-  const item = (t) => ({ y: t.y * sy, size: t.pt * PT * sf, bold: t.bold })
+  const qy = (h - qr) / 2
+  const left = qx + qr + 1.6 * sf, right = w - 1.4 * sf
+  const cx = (left + right) / 2                                   // centre of the text column
+  const maxW = Math.max(8, right - left)                          // widest a text line may be
+  const item = (t) => ({ size: t.pt * PT * sf, bold: t.bold })
   return {
-    sx, sy, sf, qr, qx, qy, cx, maxW,
-    logo: { y: T.logo.y * sy, size: T.logo.size * sf, maxW: maxW * 0.95 },
-    prop: item(T.prop), num: item(T.num), name: item(T.name), note: item(T.note),
+    sx, sy, sf, qr, qx, qy, cx, maxW, top: Math.max(1, 1.6 * sy), bottom: h - Math.max(1, 1.6 * sy),
+    logo: { size: T.logo.size * sf, maxW: maxW * 0.9 },
+    of: item(T.of), prop: item(T.prop), num: item(T.num), name: item(T.name), note: item(T.note),
   }
 }
 
