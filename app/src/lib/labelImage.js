@@ -143,16 +143,13 @@ export async function renderLabelCanvas(asset, { logo = null, size, content = 'f
     }
     return { lines, size: sz, bold, lh: sz * 1.12 }
   }
-  // category without its emoji (thermal printers can't print emoji)
-  const category = String(asset.category || '').replace(/[\p{Extended_Pictographic}️‍]/gu, '').trim()
-  // text only (no logo, no note): Property of / property name / Asset No. / asset name / category
+  // text only (no logo, note or category): Property of / property name / Asset No. / asset name
   const build = (sc) => {
     const items = []
     items.push({ ...oneLine('Property of', L.of.size * sc, L.of.bold), gap: 0 })
     items.push({ ...fitLines(asset.property_name || 'Asset Registry System', L.prop.size * sc, L.prop.bold, 2), gap: 0.2 })
     if (asset.asset_number) items.push({ ...oneLine(`Asset No. ${asset.asset_number}`, L.num.size * sc, L.num.bold, 0.7), gap: 1.2 })
     items.push({ ...fitLines(asset.asset_name || '', L.name.size * sc, L.name.bold, 2, 0.6), gap: 0.8 })
-    if (category) items.push({ ...fitLines(category, L.cat.size * sc, L.cat.bold, 2, 0.7), gap: 0.8 })
     return items
   }
   const hOf = (it) => (it.img ? it.h : it.lines.length * it.lh)
