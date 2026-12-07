@@ -4,11 +4,11 @@ import * as XLSX from 'xlsx'
 import { supabase } from '../lib/supabase'
 
 const ASSET_IMPORT_COLUMNS = [
-  'asset_code', 'asset_name', 'asset_number', 'category', 'sub_category', 'brand', 'model', 'serial_number',
+  'asset_code', 'asset_name', 'picture', 'asset_number', 'category', 'sub_category', 'brand', 'model', 'serial_number',
   'location', 'department', 'assigned_to', 'status', 'condition', 'acquisition_date',
   'acquisition_type', 'purchase_cost', 'supplier', 'warranty_start', 'warranty_expiry',
   'last_maintenance', 'maintenance_frequency_days', 'useful_life_years', 'disposal_date',
-  'disposal_reason', 'remarks', 'registered_qty', 'disposal_qty', 'picture',
+  'disposal_reason', 'remarks', 'registered_qty', 'disposal_qty',
 ]
 // "picture" is not a database column: it becomes the asset's photo_url. It can hold a web link to the
 // picture (https://…) or the file name of a picture chosen with "Add pictures" (e.g. chair-01.jpg).
@@ -93,13 +93,12 @@ function ImportBlock() {
 
   const downloadTemplate = (format) => {
     const sample = {
-      asset_code: '', asset_name: 'Sample Chair', asset_number: 'VBR-SC-001', category: '🪑 Furniture', sub_category: 'Office Chair',
+      asset_code: '', asset_name: 'Sample Chair', picture: 'sample-chair.jpg', asset_number: 'VBR-SC-001', category: '🪑 Furniture', sub_category: 'Office Chair',
       brand: '', model: '', serial_number: '', location: 'Warehouse', department: 'Procurement',
       assigned_to: '', status: 'Active', condition: 'Good', acquisition_date: '2026-01-01',
       acquisition_type: 'Purchase', purchase_cost: 5000, supplier: '', warranty_start: '',
       warranty_expiry: '', last_maintenance: '', maintenance_frequency_days: '', useful_life_years: 5,
       disposal_date: '', disposal_reason: '', remarks: '', registered_qty: 1, disposal_qty: 0,
-      picture: 'sample-chair.jpg',
     }
     if (format === 'xlsx') downloadXlsx('asset_import_template.xlsx', [sample], 'Assets')
     else downloadCsv('asset_import_template.csv', [sample], ASSET_IMPORT_COLUMNS)
