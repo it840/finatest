@@ -123,8 +123,6 @@ export async function renderLabelCanvas(asset, { logo = null, size, content = 'f
     }
   }
 
-  let logoImg = null
-  if (logo) { try { logoImg = await loadImage(logo) } catch { logoImg = null } }
 
   // one line that fits the column: shrink a little if needed (down to minF), then trim with … as a last resort
   const oneLine = (text, base, bold, minF = 0.6) => {
@@ -145,41 +143,31 @@ export async function renderLabelCanvas(asset, { logo = null, size, content = 'f
     }
     return { lines, size: sz, bold, lh: sz * 1.12 }
   }
-  const build = (sc, withNote, logoF = 1) => {
+  // category without its emoji (thermal printers can't print emoji)
+  const category = String(asset.category || '').replace(/[\p{Extended_Pictographic}️‍]/gu, '').trim()
+  // text only (no logo, no note): Property of / property name / Asset No. / asset name / category
+  const build = (sc) => {
     const items = []
     items.push({ ...oneLine('Property of', L.of.size * sc, L.of.bold), gap: 0 })
-    items.push({ ...fitLines(asset.property_name || 'Asset Registry System', L.prop.size * sc, L.prop.bold, 2), gap: 0.1 })
-    if (logoImg) {
-      const box = L.logo.size * logoF
-      const r = Math.min(L.logo.maxW / logoImg.naturalWidth, box / logoImg.naturalHeight)
-      items.push({ img: logoImg, w: logoImg.naturalWidth * r, h: logoImg.naturalHeight * r, gap: 1 })
-    } else {
-      // no logo: the Asset ID in large letters where the logo would be
-      const fam = 'Oswald, "Arial Narrow", Impact, sans-serif'
-      let sz = L.logo.size * 0.55 * sc * logoF
-      while (width(asset.asset_code || '', true, sz, fam) > L.maxW && sz > 1) sz *= 0.95
-      items.push({ lines: [asset.asset_code || ''], size: sz, bold: true, fam, lh: sz * 1.1, gap: 1 })
-    }
-    if (asset.asset_number) items.push({ ...oneLine(`Asset No. ${asset.asset_number}`, L.num.size * sc, L.num.bold, 0.7), gap: 1 })
-    items.push({ ...fitLines(asset.asset_name || '', L.name.size * sc, L.name.bold, 2, 0.6), gap: 0.5 })
-    if (withNote) items.push({ ...oneLine('Scan to look up. Do not remove.', L.note.size * sc, L.note.bold), gap: 1 })
+    items.push({ ...fitLines(asset.property_name || 'Asset Registry System', L.prop.size * sc, L.prop.bold, 2), gap: 0.2 })
+    if (asset.asset_number) items.push({ ...oneLine(`Asset No. ${asset.asset_number}`, L.num.size * sc, L.num.bold, 0.7), gap: 1.2 })
+    items.push({ ...fitLines(asset.asset_name || '', L.name.size * sc, L.name.bold, 2, 0.6), gap: 0.8 })
+    if (category) items.push({ ...fitLines(category, L.cat.size * sc, L.cat.bold, 2, 0.7), gap: 0.8 })
     return items
   }
   const hOf = (it) => (it.img ? it.h : it.lines.length * it.lh)
   const need = (items) => items.reduce((s, it, i) => s + hOf(it) + (i ? it.gap : 0), 0)
   const room = L.bottom - L.top
-  // the chosen text size if it fits; otherwise make the logo a little smaller, drop the note, then reduce the text
+  // the chosen text size if it fits; otherwise reduce the text a little at a time
   let items = null, reduced = false
   for (let sc = textScale; sc >= 0.5 && !items; sc = Math.round((sc - 0.05) * 100) / 100) {
-    for (const [withNote, logoF] of [[true, 1], [true, 0.8], [false, 1], [false, 0.75]]) {
-      const it = build(sc, withNote, logoF)
-      if (need(it) <= room) { items = it; reduced = sc < textScale || !withNote; break }
-    }
+    const it = build(sc)
+    if (need(it) <= room) { items = it; reduced = sc < textScale }
   }
-  if (!items) { items = build(0.5, false, 0.7); reduced = true }
+  if (!items) { items = build(0.5); reduced = true }
   // spread the spare height evenly between the blocks (like the reference label), centred top to bottom
   const spare = Math.max(0, room - need(items))
-  const extra = items.length > 1 ? Math.min(spare / (items.length - 1), 2.2 * L.sf) : 0
+  const extra = items.length > 1 ? Math.min(spare / (items.length - 1), 3 * L.sf) : 0
   let yTop = L.top + (spare - extra * (items.length - 1)) / 2
   items.forEach((it, i) => { if (i) yTop += it.gap + extra; it.y = yTop + hOf(it) / 2; yTop += hOf(it) })
 

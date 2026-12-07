@@ -81,12 +81,13 @@ export const LABEL_TEMPLATE = {
   qr: { x: 6.4, y: 3.7, size: 30.7 },
   // text column (right of the QR): lines are stacked top to bottom and centred, in these sizes (points).
   // Sizes are large and bold so they print clearly on a 203 dpi thermal printer (thin, small text breaks up).
-  of: { pt: 6.5, bold: true },                         // "Property of"
-  prop: { pt: 8.5, bold: true },                       // property name (up to 2 lines)
-  logo: { size: 10.5 },                                // logo height (mm)
-  num: { pt: 8.5, bold: true },                        // "Asset No. …"
-  name: { pt: 11, bold: true },                        // asset name (up to 2 lines)
-  note: { pt: 6.5, bold: true },                       // "Scan to look up. Do not remove."
+  of: { pt: 8.5, bold: true },                         // "Property of"
+  prop: { pt: 10, bold: true },                        // property name (up to 2 lines)
+  logo: { size: 10.5 },                                // (logo no longer printed on labels)
+  num: { pt: 9.5, bold: true },                        // "Asset No. …"
+  name: { pt: 12, bold: true },                        // asset name (up to 2 lines)
+  cat: { pt: 8.5, bold: true },                        // asset category
+  note: { pt: 6.5, bold: true },                       // (note no longer printed on labels)
 }
 const PT = 25.4 / 72                                   // 1 point in mm
 
@@ -104,7 +105,7 @@ export function labelLayout(w, h) {
   return {
     sx, sy, sf, qr, qx, qy, cx, maxW, top: Math.max(1, 1.6 * sy), bottom: h - Math.max(1, 1.6 * sy),
     logo: { size: T.logo.size * sf, maxW: maxW * 0.9 },
-    of: item(T.of), prop: item(T.prop), num: item(T.num), name: item(T.name), note: item(T.note),
+    of: item(T.of), prop: item(T.prop), num: item(T.num), name: item(T.name), cat: item(T.cat), note: item(T.note),
   }
 }
 
