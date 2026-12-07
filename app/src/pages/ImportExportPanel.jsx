@@ -8,8 +8,11 @@ const ASSET_IMPORT_COLUMNS = [
   'location', 'department', 'assigned_to', 'status', 'condition', 'acquisition_date',
   'acquisition_type', 'purchase_cost', 'supplier', 'warranty_start', 'warranty_expiry',
   'last_maintenance', 'maintenance_frequency_days', 'useful_life_years', 'disposal_date',
-  'disposal_reason', 'remarks', 'registered_qty', 'disposal_qty',
+  'disposal_reason', 'remarks', 'registered_qty', 'disposal_qty', 'picture',
 ]
+// "picture" is not a database column: it becomes the asset's photo_url. It can hold a web link to the
+// picture (https://…) or the file name of a picture chosen with "Add pictures" (e.g. chair-01.jpg).
+const IMAGE_TYPES = /\.(jpe?g|png|webp|gif|heic|heif)$/i
 
 function downloadBlob(filename, blob) {
   const url = URL.createObjectURL(blob)
@@ -85,6 +88,8 @@ function ImportBlock() {
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
   const inputRef = useRef(null)
+  const picRef = useRef(null)
+  const [pictures, setPictures] = useState([])      // picture files chosen to go with the sheet
 
   const downloadTemplate = (format) => {
     const sample = {
@@ -94,6 +99,7 @@ function ImportBlock() {
       acquisition_type: 'Purchase', purchase_cost: 5000, supplier: '', warranty_start: '',
       warranty_expiry: '', last_maintenance: '', maintenance_frequency_days: '', useful_life_years: 5,
       disposal_date: '', disposal_reason: '', remarks: '', registered_qty: 1, disposal_qty: 0,
+      picture: 'sample-chair.jpg',
     }
     if (format === 'xlsx') downloadXlsx('asset_import_template.xlsx', [sample], 'Assets')
     else downloadCsv('asset_import_template.csv', [sample], ASSET_IMPORT_COLUMNS)
@@ -106,9 +112,30 @@ function ImportBlock() {
     try {
       const rawRows = await parseSpreadsheet(file)
 
+      // picture files chosen with "Add pictures", by lower-case file name
+      const byName = Object.fromEntries(pictures.map(f => [f.name.trim().toLowerCase(), f]))
+      const uploaded = {}
+      const missing = []
+      const pictureUrl = async (value) => {
+        const v = String(value || '').trim()
+        if (!v) return null
+        if (/^https?:\/\//i.test(v)) return v                                  // a web link: use as is
+        const key = v.split(/[\\/]/).pop().toLowerCase()                       // a file name (folders ignored)
+        const file = byName[key] || byName[`${key}.jpg`] || byName[`${key}.jpeg`] || byName[`${key}.png`]
+        if (!file) { missing.push(v); return null }
+        if (uploaded[file.name]) return uploaded[file.name]
+        const path = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`
+        const { error: upErr } = await supabase.storage.from('asset-photos').upload(path, file, { upsert: true })
+        if (upErr) throw new Error(`Picture "${file.name}" could not be uploaded: ${upErr.message}`)
+        uploaded[file.name] = supabase.storage.from('asset-photos').getPublicUrl(path).data.publicUrl
+        return uploaded[file.name]
+      }
+      // accept "Picture", "picture", "Photo" or "photo_url" as the picture column
+      const picOf = (r) => r.picture ?? r.Picture ?? r.PICTURE ?? r.photo ?? r.Photo ?? r.photo_url ?? ''
+
       const rows = rawRows.map(r => {
         const row = {}
-        ASSET_IMPORT_COLUMNS.forEach(col => {
+        ASSET_IMPORT_COLUMNS.filter(c => c !== 'picture').forEach(col => {
           let v = r[col]
           if (v === undefined || v === '') { row[col] = null; return }
           if (['purchase_cost', 'maintenance_frequency_days', 'useful_life_years', 'registered_qty', 'disposal_qty'].includes(col)) {
@@ -118,8 +145,16 @@ function ImportBlock() {
           }
         })
         if (!row.asset_code) delete row.asset_code // let DB auto-generate
+        row.__picture = picOf(r)
         return row
       }).filter(r => r.asset_name)
+
+      setResult('Uploading pictures…')
+      for (const row of rows) {
+        const url = await pictureUrl(row.__picture)
+        if (url) row.photo_url = url
+        delete row.__picture
+      }
 
       if (rows.length === 0) throw new Error('No valid rows found. Make sure the file has an "asset_name" column with values.')
 
@@ -137,12 +172,15 @@ function ImportBlock() {
         if (error) throw error
         inserted = withoutCode.length
       }
-      setResult(`Imported ${upserted + inserted} rows (${upserted} matched by Asset ID, ${inserted} new).`)
+      const withPic = rows.filter(r => r.photo_url).length
+      setResult(`Imported ${upserted + inserted} rows (${upserted} matched by Asset ID, ${inserted} new). ${withPic} with a picture.`
+        + (missing.length ? ` Picture not found for: ${[...new Set(missing)].join(', ')} — add those files with "Add pictures" and import again.` : ''))
     } catch (err) {
       setError(err.message || 'Import failed.')
     } finally {
       setBusy(false)
       if (inputRef.current) inputRef.current.value = ''
+      setPictures([]); if (picRef.current) picRef.current.value = ''
     }
   }
 
@@ -153,7 +191,16 @@ function ImportBlock() {
         Upload a CSV, XLSX, or XLS file with an <code>asset_name</code> column at minimum. Rows with a matching <code>asset_code</code> update
         the existing asset; rows without one are added as new assets. Works with files from Excel, Google Sheets, or Numbers.
       </p>
+      <p className="text-xs text-muted mb-3">
+        <b>Pictures:</b> in the <code>picture</code> column, type the picture’s file name (e.g. <code>chair-01.jpg</code>) or a web link
+        (https://…). For file names, click <b>Add pictures</b> first and select those picture files, then <b>Choose File</b> for the sheet.
+        Pictures pasted inside Excel cells can’t be read — use file names instead.
+      </p>
       <div className="flex items-center gap-3 mb-2 flex-wrap">
+        <button onClick={() => picRef.current?.click()} disabled={busy} type="button"
+          className="px-3 py-2 text-sm border border-hairline rounded hover:bg-hairline/20 disabled:opacity-50">
+          {pictures.length ? `${pictures.length} picture${pictures.length === 1 ? '' : 's'} added` : 'Add pictures'}
+        </button>
         <button onClick={() => inputRef.current?.click()} disabled={busy}
           className="px-3 py-2 text-sm bg-theme-accent text-white rounded hover:bg-theme-accent/90 disabled:opacity-50">
           {busy ? 'Importing…' : 'Choose File'}
@@ -165,6 +212,8 @@ function ImportBlock() {
           Excel template
         </button>
         <input ref={inputRef} type="file" accept=".csv,.xlsx,.xls" onChange={onFile} className="hidden" />
+        <input ref={picRef} type="file" accept="image/*" multiple className="hidden" aria-label="Add pictures"
+          onChange={e => setPictures([...(e.target.files || [])].filter(f => IMAGE_TYPES.test(f.name) || f.type.startsWith('image/')))} />
       </div>
       {result && <div className="text-sm text-success mt-2">{result}</div>}
       {error && <div className="text-sm text-danger mt-2">{error}</div>}
