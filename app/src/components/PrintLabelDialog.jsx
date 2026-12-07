@@ -190,6 +190,10 @@ export default function PrintLabelDialog({ asset, logo, onClose }) {
             className="px-4 py-2 text-sm border border-hairline rounded hover:bg-theme-hover disabled:opacity-50">
             {busy === 'png' ? 'Saving…' : 'Download PNG'}
           </button>
+          <button onClick={() => download('jpeg')} disabled={!!busy || !logoReady} title="Save the label as a JPEG image (203 dpi), e.g. for apps or printers that only take JPG"
+            className="px-4 py-2 text-sm border border-hairline rounded hover:bg-theme-hover disabled:opacity-50">
+            {busy === 'jpeg' ? 'Saving…' : 'Download JPEG'}
+          </button>
           <button onClick={print} disabled={!logoReady || !labelImg} className="px-4 py-2 text-sm bg-theme-accent text-white rounded hover:bg-theme-accent/90 disabled:opacity-50">Print</button>
         </div>
       </div>

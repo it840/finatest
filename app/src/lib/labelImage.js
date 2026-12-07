@@ -248,13 +248,32 @@ function saveBlob(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 2000)
 }
 
-// Downloads the label as a PNG image (203 dpi, pure black and white, one pixel per printer dot) or a PDF
+// Writes the print resolution into a JPEG's JFIF header (dots per inch), so it prints at the real label size.
+async function jpegWithDpi(blob, pxPerMm) {
+  const b = new Uint8Array(await blob.arrayBuffer())
+  const dpi = Math.round(pxPerMm * 25.4)
+  // JFIF APP0: FF D8 FF E0 <len> 'JFIF\0' <ver 2 bytes> <units> <Xdensity 2> <Ydensity 2>
+  if (b[2] === 0xFF && b[3] === 0xE0 && String.fromCharCode(...b.slice(6, 10)) === 'JFIF') {
+    b[13] = 1                                   // units: dots per inch
+    b[14] = dpi >> 8; b[15] = dpi & 0xFF
+    b[16] = dpi >> 8; b[17] = dpi & 0xFF
+  }
+  return new Blob([b], { type: 'image/jpeg' })
+}
+
+// Downloads the label as a PNG or JPEG image (203 dpi, black and white, one pixel per printer dot) or a PDF
 // whose page is exactly the label size
 export async function downloadLabel(asset, { logo, size, content, textScale = 1, pxPerMm = 8 }, format = 'pdf') {
   const canvas = await renderLabelCanvas(asset, { logo, size, content, textScale, pxPerMm })
   if (format === 'png') {
     const blob = await pngWithDpi(await new Promise(res => canvas.toBlob(res, 'image/png')), pxPerMm)
     saveBlob(blob, `${fileBase(asset, size)}.png`)
+    return
+  }
+  if (format === 'jpeg') {
+    // best quality, so the QR squares and text keep sharp edges
+    const blob = await jpegWithDpi(await new Promise(res => canvas.toBlob(res, 'image/jpeg', 1)), pxPerMm)
+    saveBlob(blob, `${fileBase(asset, size)}.jpg`)
     return
   }
   const { jsPDF } = await import('jspdf')
