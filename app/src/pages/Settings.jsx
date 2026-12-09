@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import AccountPanel from './AccountPanel'
 import ImportExportPanel from './ImportExportPanel'
@@ -222,11 +222,25 @@ function UsersPanel({ currentUserId }) {
     ])
     setUsers(data || [])
     setCodes(Object.fromEntries((codes.data || []).map(c => [c.user_id, c.set_at])))
+    setViewable(Object.fromEntries((codes.data || []).map(c => [c.user_id, !!c.viewable])))
+    setShown({})
     setLoading(false)
   }
   useEffect(() => { load() }, [])
   // scan codes: which users have one (the codes themselves are never shown)
   const [codes, setCodes] = useState({})
+  const [viewable, setViewable] = useState({})      // codes that can be shown (set after viewing was added)
+  const [shown, setShown] = useState({})            // user id -> code currently shown
+  const hideTimers = useRef({})
+  const toggleCode = async (u) => {
+    if (shown[u.id]) { setShown(s => { const n = { ...s }; delete n[u.id]; return n }); return }
+    const { data, error } = await supabase.rpc('view_scan_pin', { p_user: u.id })
+    if (error) { setError(error.message); return }
+    if (!data) { setViewable(v => ({ ...v, [u.id]: false })); return }
+    setShown(s => ({ ...s, [u.id]: data }))
+    clearTimeout(hideTimers.current[u.id])
+    hideTimers.current[u.id] = setTimeout(() => setShown(s => { const n = { ...s }; delete n[u.id]; return n }), 15000)   // hide again after 15 s
+  }
   const [codeFor, setCodeFor] = useState(null)
   const [codeNotice, setCodeNotice] = useState('')
   const removeCode = async (u) => {
@@ -294,8 +308,13 @@ function UsersPanel({ currentUserId }) {
                 </td>
                 <td className="px-3 py-2 whitespace-nowrap">
                   {codes[u.id]
-                    ? <span className="text-success" title={`Set on ${new Date(codes[u.id]).toLocaleDateString()}`}>● Set</span>
+                    ? (shown[u.id]
+                      ? <span className="font-mono font-semibold tracking-[0.3em] text-ink bg-paper border border-hairline rounded px-2 py-0.5" aria-label={`Scan code ${shown[u.id]}`}>{shown[u.id]}</span>
+                      : <span className="text-success" title={`Set on ${new Date(codes[u.id]).toLocaleDateString()}`}>● Set</span>)
                     : <span className="text-muted">Not set</span>}
+                  {codes[u.id] && (viewable[u.id]
+                    ? <button onClick={() => toggleCode(u)} className="ml-3 text-ink underline" aria-label={`${shown[u.id] ? 'Hide' : 'View'} scan code of ${u.full_name}`}>{shown[u.id] ? 'Hide' : 'View'}</button>
+                    : <span className="ml-3 text-xs text-muted" title="This code was set before codes could be viewed. Use Change to set it again, then it can be viewed.">Hidden · change to view</span>)}
                   <button onClick={() => setCodeFor(u)} className="ml-3 text-ink underline">{codes[u.id] ? 'Change' : 'Set'}</button>
                   {codes[u.id] && <button onClick={() => removeCode(u)} className="ml-3 text-danger underline">Remove</button>}
                 </td>
